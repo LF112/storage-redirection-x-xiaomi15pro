@@ -102,6 +102,7 @@ impl SettingsHub {
             excluded_real_paths: user.excluded_real_paths.clone(),
             sandboxed_paths: user.sandboxed_paths.clone(),
             read_only_paths: user.read_only_paths.clone(),
+            blacklisted_paths: user.blacklisted_paths.clone(),
             path_mappings: user.path_mappings.clone(),
         })
     }
@@ -271,6 +272,7 @@ impl SettingsHub {
                     excluded_real_paths: profile.excluded_real_paths.clone(),
                     sandboxed_paths: profile.sandboxed_paths.clone(),
                     read_only_paths: profile.read_only_paths.clone(),
+                    blacklisted_paths: profile.blacklisted_paths.clone(),
                     path_mappings: profile.path_mappings.clone(),
                 });
             }

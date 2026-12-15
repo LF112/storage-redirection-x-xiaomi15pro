@@ -13,6 +13,7 @@ pub enum RedirectAction {
     Allow,
     Redirect,
     DenyReadOnly,
+    DenyHiddenPath,
 }
 
 #[derive(Clone)]
@@ -25,12 +26,23 @@ pub struct RedirectDecision {
 }
 
 impl RedirectDecision {
+    pub(crate) fn hidden_path(path: &str) -> Self {
+        Self {
+            action: RedirectAction::DenyHiddenPath,
+            new_path: path.to_owned(),
+            is_mapping: false,
+        }
+    }
+
     pub fn is_redirect(&self) -> bool {
         matches!(self.action, RedirectAction::Redirect)
     }
 
     pub fn is_denied(&self) -> bool {
-        matches!(self.action, RedirectAction::DenyReadOnly)
+        matches!(
+            self.action,
+            RedirectAction::DenyReadOnly | RedirectAction::DenyHiddenPath
+        )
     }
 }
 

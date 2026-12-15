@@ -2511,6 +2511,7 @@ fn passthrough_host_config() -> crate::fuse_redirect::FuseRedirectConfig {
         excluded_real_paths: Vec::new(),
         sandboxed_paths: Vec::new(),
         read_only_paths: Vec::new(),
+        blacklisted_paths: Vec::new(),
         path_mappings: Vec::new(),
         is_mapping_mode_only: false,
         is_monitor_only: false,

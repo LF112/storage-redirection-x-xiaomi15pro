@@ -61,6 +61,20 @@ impl RuntimeFlow {
                     self.app_uid,
                     self.app_pid
                 );
+            } else if let Some(signal) = self.visibility_mount.take() {
+                // 挂载前和屏障交接时都可能读到原目录。必须在应用首次运行前拿到本次结果。
+                let mount_started_ms = monotonic_ms();
+                if let Err(error) = signal.and_then(|signal| signal.wait()) {
+                    log::error!(
+                        "visibility mount unavailable pkg={} err={}",
+                        self.package_name,
+                        error
+                    );
+                    // SAFETY: 当前为已特化且配置了可见性限制的独立应用子进程。
+                    unsafe { libc::_exit(126) };
+                }
+                self.is_mount_applied = true;
+                mount_check_ms = monotonic_ms().saturating_sub(mount_started_ms);
             } else {
                 let mount_started_ms = monotonic_ms();
                 // pre 阶段通常已经发出请求；这里只补发"延迟负载"这一类。

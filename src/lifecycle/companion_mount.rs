@@ -137,7 +137,7 @@ pub fn execute_companion_mount_request(request: &CompanionMountRequest) -> bool 
             request.pid
         );
     }
-    // 先落 fail-closed 屏障再进入宿主握手/挂载：Zygisk 应用主线程不等待挂载，
+    // 先落 fail-closed 屏障再进入宿主握手/挂载：普通异步请求不等待挂载，
     // 宿主握手最坏需要数秒，期间应用会看到未套规则的
     // 原生全景（沙箱/隐藏规则的可见窗口）。屏障把这段窗口内的视图变成只读空
     // 目录，FUSE 落地后压在屏障之上；挂载链路彻底失败时屏障常驻（fail-closed）。
@@ -148,11 +148,13 @@ pub fn execute_companion_mount_request(request: &CompanionMountRequest) -> bool 
     // /storage/emulated/0 为空、写入 EROFS）。监视是辅助能力，失败语义必须是
     // fail-open：清理死宿主层与历史残留屏障后保留原生 MediaProvider FUSE 视图。
     let barrier_roots = crate::fuse_redirect::scoped_fuse_mount_roots_for_request(request);
+    let needs_barrier = !request.is_monitor_only
+        && crate::fuse_redirect::config::mount_request_has_policy_rules(request);
     let mut barrier_fds: Vec<c_int> = Vec::new();
     if !barrier_roots.is_empty() {
         if request.is_monitor_only {
             recover_storage_view_roots_for_monitor(request, &barrier_roots);
-        } else {
+        } else if needs_barrier {
             mount_storage_view_barriers(request, &barrier_roots);
             // 屏障刚压上去，此刻它是这些路径的栈顶：抓一份 fd 交给挂载子进程，
             // 由它在接入视图之前摘掉（原因见 open_fail_closed_barrier_fds 上方注释）。
@@ -170,7 +172,7 @@ pub fn execute_companion_mount_request(request: &CompanionMountRequest) -> bool 
     );
     let is_success = run_mount_in_forked_child(request, &barrier_fds);
     close_barrier_fds(&barrier_fds);
-    if !is_success && !barrier_roots.is_empty() && !request.is_monitor_only {
+    if !is_success && !barrier_roots.is_empty() && needs_barrier {
         // 子进程在接入视图前已摘掉屏障；接管失败就必须把它压回去，否则应用会带着
         // 未套规则的原生视图继续运行（fail-open）。屏障挂载本身幂等（先卸同根残留再挂）。
         mount_storage_view_barriers(request, &barrier_roots);
@@ -1525,6 +1527,8 @@ fn handle_child_process(
         true
     } else if request.is_monitor_only {
         mount_mgr.ensure_mount_namespace_prepared()
+    } else if !request.blacklisted_paths.is_empty() {
+        mount_mgr.apply_blacklisted_paths(&request.blacklisted_paths)
     } else if request.is_mapping_mode_only {
         log::info!("map-only mount count={}", request.path_mappings.len());
         mount_mgr.apply_path_mappings_only(
@@ -1624,6 +1628,7 @@ fn handle_child_process(
         // 写在 daemon 路径里，走 companion 的应用（普通应用正是这条）在 x86_64 Android 13/14
         // 上继续失败。顺序约束见 crate::system_fuse_view 模块文档。
         if !cleared_system_view_before_preattach
+            && request.blacklisted_paths.is_empty()
             && crate::system_fuse_view::should_clear_system_fuse_view_for_platform()
         {
             crate::system_fuse_view::log_view_stack_for_package(
@@ -1662,10 +1667,15 @@ fn handle_child_process(
         } else {
             Vec::new()
         };
-        let restored_own_private = mount_mgr.restore_own_private_system_view(
-            &private_skip_roots,
-            !request.is_mapping_mode_only && !request.is_monitor_only,
-        );
+        // 黑名单没有私有目录重定向，恢复整棵私有目录会盖住子目录的黑名单。
+        let restored_own_private = if request.blacklisted_paths.is_empty() {
+            mount_mgr.restore_own_private_system_view(
+                &private_skip_roots,
+                !request.is_mapping_mode_only && !request.is_monitor_only,
+            )
+        } else {
+            0
+        };
         log::info!(
             "own private system view restored count={} pkg={} pid={}",
             restored_own_private,

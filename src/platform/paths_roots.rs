@@ -229,6 +229,14 @@ pub fn android_private_data_media_root(
     ))
 }
 
+/// 输入相对于 `/storage/emulated`。分身空间会把其它用户的媒体合并到同一次查询中。
+/// 保留系统用户根和 `obb` 入口，仅提取其它用户根下的实际内容。
+pub fn foreign_storage_child(rel: &str, user_id: i32) -> Option<&str> {
+    let (head, child) = rel.split_once('/')?;
+    let owner = head.parse::<i32>().ok()?;
+    (owner >= 0 && owner != user_id && !child.is_empty()).then_some(child)
+}
+
 // 解析 /storage/emulated/<user_id>/... 中的 user_id，失败返回 -1
 pub fn extract_user_id_from_storage_path(path: &str) -> i32 {
     const PREFIX: &str = "/storage/emulated/";

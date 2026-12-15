@@ -36,7 +36,8 @@ pub(crate) use context::{
 };
 pub(crate) use context::{pop_scanned_file, push_scanned_file};
 pub(crate) use jni_query::{
-    cursor_row_action, is_redirect_enabled_for_caller_uid, path_exists_for_cursor_row,
+    cursor_row_action, has_media_visibility_rules_for_caller_uid,
+    is_redirect_enabled_for_caller_uid, path_exists_for_cursor_row,
     resolve_download_media_placeholder_path_for_caller, resolve_media_store_direct_path_for_caller,
     resolve_open_storage_path_for_caller, rewrite_cursor_storage_path_for_caller,
     rewrite_media_store_bucket_id_for_caller, rewrite_media_store_storage_path_for_caller,

@@ -68,6 +68,9 @@ pub(crate) fn rewrite_cursor_storage_path_for_caller(
     if caller_package.is_empty() {
         return None;
     }
+    if writer::is_path_hidden_for_caller(path_text, &caller_package, caller_uid) {
+        return Some(String::new());
+    }
     crate::hook::push_current_caller_scope(&caller_package, caller_uid);
     let _explicit_caller = crate::hook::enter_explicit_caller_decision();
     let result = rewrite_cursor_storage_path_for_mapping_view(
@@ -625,6 +628,11 @@ pub(crate) fn rewrite_media_store_bucket_id_for_caller(
     None
 }
 
+pub(crate) fn has_media_visibility_rules_for_caller_uid(caller_uid: i32) -> bool {
+    let package = resolve_redirect_caller_package(caller_uid);
+    !package.is_empty() && writer::caller_has_media_visibility_rules(&package, caller_uid)
+}
+
 pub(crate) fn is_redirect_enabled_for_caller_uid(caller_uid: i32) -> bool {
     if caller_uid < 0 {
         return false;
@@ -658,6 +666,9 @@ pub(crate) fn should_hide_cursor_storage_path_for_caller(
     let user_id = platform::user_id_from_uid(caller_uid);
     if user_id < 0 {
         return log("user_empty", path_text, &caller_package, "", false);
+    }
+    if writer::is_path_hidden_for_caller(path_text, &caller_package, caller_uid) {
+        return log("hidden_path", path_text, &caller_package, "", true);
     }
     let resolved_path = paths::resolve_user_path(&paths::normalize(path_text), user_id);
     if !writer::is_path_in_user_storage(&resolved_path, user_id) {
@@ -1536,6 +1547,13 @@ fn compute_caller_row_plan(caller_package: &str, caller_uid: i32) -> CallerRowPl
     let user_id = platform::user_id_from_uid(caller_uid);
     if user_id < 0 {
         return CallerRowPlan::PerRow;
+    }
+    // 空黑名单和无规则的仅映射模式沿用系统视图，不能把整库改写到沙盒。
+    if SettingsHub::instance()
+        .get_user_redirect_enablement(caller_package, caller_uid, user_id)
+        .is_mapping_mode_only
+    {
+        return CallerRowPlan::Pass;
     }
     let target =
         writer::resolve_system_writer_redirect_target(caller_package, caller_uid, user_id, false);

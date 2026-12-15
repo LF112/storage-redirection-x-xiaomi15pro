@@ -271,7 +271,8 @@ pub fn is_module_redirect_mount(
     target: &str,
     package_name: &str,
 ) -> bool {
-    if is_module_mount_source(source)
+    if source == "srx_blacklist"
+        || is_module_mount_source(source)
         || is_module_anchor_mount_source(source)
         || is_module_anchor_mount_target(target)
     {

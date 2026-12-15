@@ -25,6 +25,7 @@ struct CacheEntry {
     is_mapping_mode_only: bool,
     sandboxed_paths: Vec<String>,
     read_only_paths: Vec<String>,
+    blacklisted_paths: Vec<String>,
     has_config: bool,
 }
 
@@ -39,6 +40,7 @@ impl CacheEntry {
             is_mapping_mode_only: false,
             sandboxed_paths: Vec::new(),
             read_only_paths: Vec::new(),
+            blacklisted_paths: Vec::new(),
             has_config: false,
         }
     }
@@ -112,6 +114,16 @@ impl SettingsHub {
         self.ensure_raw_config_cache_entry(package_name, user_id)
             .filter(|entry| entry.has_config && entry.is_enabled)
             .map_or_default(|entry| entry.read_only_paths)
+    }
+
+    pub fn get_user_blacklisted_paths_in_raw_config(
+        &self,
+        package_name: &str,
+        user_id: i32,
+    ) -> Vec<String> {
+        self.ensure_raw_config_cache_entry(package_name, user_id)
+            .filter(|entry| entry.has_config && entry.is_enabled)
+            .map_or_default(|entry| entry.blacklisted_paths)
     }
 
     fn ensure_raw_config_cache_entry(
@@ -237,6 +249,7 @@ fn parse_raw_config_entry(
     let mut is_mapping_mode_only = false;
     let mut sandboxed_paths = Vec::new();
     let mut read_only_paths = Vec::new();
+    let mut blacklisted_paths = Vec::new();
     let content = fs::read_to_string(resolved_path).unwrap_or_default();
     if !content.is_empty() {
         match serde_json::from_str::<Value>(&content) {
@@ -246,14 +259,22 @@ fn parse_raw_config_entry(
                 {
                     let enabled = user.get("enabled");
                     is_enabled = enabled.is_none_or(|value| value.as_bool().unwrap_or(false));
-                    is_mapping_mode_only = user
-                        .get("mapping_mode_only")
-                        .and_then(|value| value.as_bool())
-                        .unwrap_or(false);
-                    sandboxed_paths =
-                        parse_raw_sandboxed_paths(user.get("sandboxed_paths"), user_id);
-                    read_only_paths =
-                        parse_raw_read_only_paths(user.get("read_only_paths"), user_id);
+                    if user.get("blacklist_mode").and_then(Value::as_bool) == Some(true) {
+                        is_mapping_mode_only = true;
+                        blacklisted_paths = super::ingest::parse_blacklisted_paths(
+                            user.get("blacklisted_paths"),
+                            &crate::platform::paths::storage_user_root_for_user(user_id),
+                        );
+                    } else {
+                        is_mapping_mode_only = user
+                            .get("mapping_mode_only")
+                            .and_then(|value| value.as_bool())
+                            .unwrap_or(false);
+                        sandboxed_paths =
+                            parse_raw_sandboxed_paths(user.get("sandboxed_paths"), user_id);
+                        read_only_paths =
+                            parse_raw_read_only_paths(user.get("read_only_paths"), user_id);
+                    }
                     has_config = true;
                 }
             }
@@ -276,6 +297,7 @@ fn parse_raw_config_entry(
         is_mapping_mode_only,
         sandboxed_paths,
         read_only_paths,
+        blacklisted_paths,
         has_config,
     }
 }

@@ -187,6 +187,9 @@ fn process_app_mount_namespace_redirect(
     let user_id = platform::user_id_from_uid(self_uid);
     let resolved_path = paths::resolve_user_path(&normalized_path, user_id);
     let router = super::router::PathRouter::instance();
+    if writer::is_path_hidden_for_caller(pathname, package_name, self_uid) {
+        return RedirectDecision::hidden_path(&normalized_path);
+    }
     if writer::is_path_in_user_storage(&resolved_path, user_id) {
         let read_only_check_path = if is_write_operation {
             router.read_only_check_path(&resolved_path)

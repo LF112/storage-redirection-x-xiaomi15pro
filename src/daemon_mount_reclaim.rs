@@ -140,6 +140,7 @@ pub fn cleanup_all_mount_states() -> bool {
             path_mappings: Vec::new(),
             sandboxed_paths: Vec::new(),
             read_only_paths: Vec::new(),
+            blacklisted_paths: Vec::new(),
             is_mapping_mode_only: false,
             is_monitor_only: false,
             storage_backend_mode: crate::config::StorageBackendMode::Namespace,

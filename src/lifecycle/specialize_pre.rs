@@ -7,6 +7,7 @@ mod writer_state;
 
 use super::RuntimeFlow;
 use super::mount_request::send_mount_request;
+use super::visibility_mount::VisibilityMount;
 use identity::ProcessIdentity;
 use payload::{CompanionMountRequest, build_companion_request_payload};
 use perf::{SpecializePerf, SpecializePerfStages, log_specialize_perf};
@@ -139,6 +140,7 @@ impl RuntimeFlow {
         );
 
         self.is_mount_request_sent = false;
+        self.visibility_mount = None;
         self.is_mount_applied = false;
         self.deferred_mount_payload.clear();
         self.is_system_writer_hook_redirect = false;
@@ -456,6 +458,7 @@ impl RuntimeFlow {
             excluded_real_paths,
             sandboxed_paths,
             read_only_paths,
+            blacklisted_paths,
             path_mappings,
             is_mapping_mode_only,
             redirect_base,
@@ -478,6 +481,7 @@ impl RuntimeFlow {
                 excluded_real_paths,
                 sandboxed_paths,
                 read_only_paths,
+                blacklisted_paths,
                 path_mappings,
                 is_mapping_mode_only,
             } = route_config;
@@ -495,6 +499,7 @@ impl RuntimeFlow {
                 excluded_real_paths,
                 sandboxed_paths,
                 read_only_paths,
+                blacklisted_paths,
                 path_mappings,
                 is_mapping_mode_only,
                 redirect_base,
@@ -502,6 +507,7 @@ impl RuntimeFlow {
         } else {
             let user_id = platform::user_id_from_uid(self.app_uid);
             (
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -598,6 +604,7 @@ impl RuntimeFlow {
             && excluded_real_paths.is_empty()
             && sandboxed_paths.is_empty()
             && read_only_paths.is_empty()
+            && blacklisted_paths.is_empty()
             && path_mappings.is_empty()
         {
             log::info!(
@@ -642,6 +649,7 @@ impl RuntimeFlow {
             excluded_real_paths: &excluded_real_paths,
             sandboxed_paths: &sandboxed_paths,
             read_only_paths: &read_only_paths,
+            blacklisted_paths: &blacklisted_paths,
             path_mappings: &path_mappings,
             is_mapping_mode_only,
             is_monitor_only,
@@ -650,7 +658,13 @@ impl RuntimeFlow {
         });
         perf_stages.payload_ms = monotonic_ms().saturating_sub(payload_started_ms);
         perf_stages.payload_bytes = payload.len();
-        if payload.is_empty() {
+        let is_pre_mount_request = !is_system_writer && !is_shared_uid_writer && !is_monitor_bridge;
+        let needs_visibility_mount = is_pre_mount_request
+            && !is_monitor_only
+            && (10000..=19999).contains(&(self.app_uid % platform::ANDROID_USER_ID_OFFSET))
+            && (!blacklisted_paths.is_empty()
+                || (!is_mapping_mode_only && !allowed_real_paths.is_empty()));
+        if payload.is_empty() && !needs_visibility_mount {
             self.log_specialize_exit(
                 "empty_payload",
                 config.get_app_count(),
@@ -665,10 +679,14 @@ impl RuntimeFlow {
         // `mount intent write failed`，而意图状态本身并没有写进去。意图从 daemon /
         // companion 收到请求时写 `applying` 开始记录，结束后写 mounted / failed。
 
-        // 预挂载路径与兜底路径的发送动作完全一致，只有额外日志和退出原因不同
-        let is_pre_mount_request = !is_system_writer && !is_shared_uid_writer && !is_monitor_bridge;
         let send_started_ms = monotonic_ms();
-        self.is_mount_request_sent = send_mount_request(self.api.as_ref(), &payload);
+        if needs_visibility_mount {
+            let signal = VisibilityMount::request(self.api.as_ref(), &payload);
+            self.is_mount_request_sent = signal.is_ok();
+            self.visibility_mount = Some(signal);
+        } else {
+            self.is_mount_request_sent = send_mount_request(self.api.as_ref(), &payload, None);
+        }
         perf_stages.send_ms = monotonic_ms().saturating_sub(send_started_ms);
         if is_pre_mount_request {
             log::info!(
@@ -697,7 +715,7 @@ impl RuntimeFlow {
         }
 
         let payload = std::mem::take(&mut self.deferred_mount_payload);
-        if send_mount_request(self.api.as_ref(), &payload) {
+        if send_mount_request(self.api.as_ref(), &payload, None) {
             self.is_mount_request_sent = true;
         }
         log::info!(

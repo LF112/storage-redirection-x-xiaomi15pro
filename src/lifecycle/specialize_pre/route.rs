@@ -8,6 +8,7 @@ pub(super) struct RouteConfigSnapshot {
     pub(super) excluded_real_paths: Vec<String>,
     pub(super) sandboxed_paths: Vec<String>,
     pub(super) read_only_paths: Vec<String>,
+    pub(super) blacklisted_paths: Vec<String>,
     pub(super) path_mappings: Vec<PathMapping>,
     pub(super) is_mapping_mode_only: bool,
 }
@@ -21,6 +22,7 @@ impl RouteConfigSnapshot {
                 .map_or_default(|profile| profile.excluded_real_paths.clone()),
             sandboxed_paths: profile.map_or_default(|profile| profile.sandboxed_paths.clone()),
             read_only_paths: profile.map_or_default(|profile| profile.read_only_paths.clone()),
+            blacklisted_paths: profile.map_or_default(|profile| profile.blacklisted_paths.clone()),
             path_mappings: profile.map_or_default(|profile| profile.path_mappings.clone()),
             is_mapping_mode_only: profile.is_some_and(|profile| profile.is_mapping_mode_only),
         }

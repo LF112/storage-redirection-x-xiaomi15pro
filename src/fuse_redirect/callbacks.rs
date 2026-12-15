@@ -412,6 +412,10 @@ impl Filesystem for FuseRedirectFs {
         match Self::child_rel(&parent_rel, name) {
             Ok(rel) => {
                 let policy = self.policy_for_read_request(req, Some(parent), Some(&rel));
+                if policy.is_hidden_rel(&rel) {
+                    reply.error(Errno::ENOENT);
+                    return;
+                }
                 // 毒化 shm 在解析阶段就地处置：删除毒化内容后立即补 0 字节同名文件，
                 // 因此本次 LOOKUP 能正常解析到该空边车（不再落 ENOENT 负缓存），应用
                 // 随后的 O_CREAT 打开会直接命中它并由 SQLite 初始化 wal-index。
@@ -451,6 +455,13 @@ impl Filesystem for FuseRedirectFs {
             return;
         }
         let mut policy = self.policy_for_read_request(req, Some(ino), None);
+        if self
+            .path_for_ino(ino)
+            .is_some_and(|rel| policy.is_hidden_rel(&rel))
+        {
+            reply.error(Errno::ENOENT);
+            return;
+        }
         // fstat on open fd：fd 可能已跨进程（binder dup），按请求者 uid 重新路由
         // 会把合法 fstat 打成 ENOENT，回退到 inode 属主策略（文件身份已固定）。
         // 不以 fh 是否存在为门控：内核对 fstat 未必置 FUSE_GETATTR_FH，而非属主
@@ -577,13 +588,17 @@ impl Filesystem for FuseRedirectFs {
             let cache_lock_started = track_dir_perf.then(Instant::now);
             let cached = {
                 let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-                state.dir_candidate_cache.get(&rel).map(|cached| {
-                    (
-                        cached.created_at,
-                        cached.candidates.clone(),
-                        cached.sources.clone(),
-                    )
-                })
+                state
+                    .dir_candidate_cache
+                    .get(&rel)
+                    .filter(|cached| cached.policy_fingerprint == policy.fingerprint)
+                    .map(|cached| {
+                        (
+                            cached.created_at,
+                            cached.candidates.clone(),
+                            cached.sources.clone(),
+                        )
+                    })
             };
             lock_wait_ns = lock_wait_ns.saturating_add(elapsed_ns(cache_lock_started));
             let (cached_candidates, cache_miss_reason) = match cached {
@@ -617,7 +632,7 @@ impl Filesystem for FuseRedirectFs {
                 let scan_started = track_dir_perf.then(Instant::now);
                 // 直通子树（obb/其它用户号）在 redirect/real 两个策略后端上没有对应目录，
                 // 常规收集恒为空；可视性由 backend_for_relative 的直通分支决定，这里直接
-                // 枚举直通后端，不做任何策略过滤。
+                // 枚举直通后端，readdir 再按当前调用方过滤。
                 let (candidates, sources) = if policy.is_foreign_view_rel(&rel) {
                     let mut entries = Vec::new();
                     let mut seen = HashMap::new();
@@ -696,6 +711,7 @@ impl Filesystem for FuseRedirectFs {
                     state.dir_candidate_cache.insert(
                         rel,
                         CachedDirCandidates {
+                            policy_fingerprint: policy.fingerprint,
                             created_at: Instant::now(),
                             estimated_bytes,
                             candidates: candidates.clone(),
@@ -733,8 +749,8 @@ impl Filesystem for FuseRedirectFs {
 
     fn readdir(
         &self,
-        _req: &Request,
-        _ino: INodeNo,
+        req: &Request,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
@@ -749,7 +765,12 @@ impl Filesystem for FuseRedirectFs {
             reply.error(Errno::EBADF);
             return;
         };
+        let policy = self.policy_for_read_request(req, Some(ino), None);
         for (index, entry) in entries.iter().enumerate().skip(offset as usize) {
+            // 已打开的目录句柄可能跨越策略热重载。
+            if policy.is_hidden_rel(&entry.rel) {
+                continue;
+            }
             if reply.add(entry.ino, (index + 1) as u64, entry.kind, &entry.name) {
                 break;
             }

@@ -90,6 +90,7 @@ pub struct UserProfile {
     pub excluded_real_paths: Vec<String>,
     pub sandboxed_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    pub blacklisted_paths: Vec<String>,
     pub path_mappings: Vec<PathMapping>,
 }
 
@@ -107,6 +108,7 @@ pub struct ResolvedUserProfile {
     pub excluded_real_paths: Vec<String>,
     pub sandboxed_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    pub blacklisted_paths: Vec<String>,
     pub path_mappings: Vec<PathMapping>,
 }
 
@@ -202,6 +204,7 @@ impl DaemonReconcileConfigSnapshot {
             excluded_real_paths: user.excluded_real_paths.clone(),
             sandboxed_paths: user.sandboxed_paths.clone(),
             read_only_paths: user.read_only_paths.clone(),
+            blacklisted_paths: user.blacklisted_paths.clone(),
             path_mappings: user.path_mappings.clone(),
         })
     }
@@ -292,6 +295,7 @@ pub struct MonitorAppSpec {
     pub excluded_real_paths: Vec<String>,
     pub sandboxed_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    pub blacklisted_paths: Vec<String>,
     pub path_mappings: Vec<PathMapping>,
 }
 

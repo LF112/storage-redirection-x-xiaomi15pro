@@ -246,6 +246,7 @@ struct UserProfile {
     excluded_real_paths: Vec<String>,
     sandboxed_paths: Vec<String>,
     read_only_paths: Vec<String>,
+    blacklisted_paths: Vec<String>,
     path_mappings: Vec<PathMapping>,
 }
 
@@ -367,6 +368,7 @@ pub fn normalize_app_config(package_name: &str, json: &str) -> serde_json::Value
             user_id.to_string(),
             serde_json::json!({
                 "enabled": profile.is_enabled,
+                "blacklisted_paths": profile.blacklisted_paths.iter().map(|path| relative_rule(path, &root)).collect::<Vec<_>>(),
                 "mapping_mode_only": profile.is_mapping_mode_only,
                 "allowed_real_paths": allowed,
                 "excluded_real_paths": [],

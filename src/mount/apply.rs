@@ -155,6 +155,60 @@ impl MountPlanner {
         );
     }
 
+    /// 宿主不可用时只覆盖应用命名空间内已有的目录，不在共享存储创建占位符。
+    pub fn apply_blacklisted_paths(&mut self, folders: &[String]) -> bool {
+        if !self.ensure_mount_namespace_prepared() {
+            return false;
+        }
+        let root = paths::storage_user_root_for_user(self.user_id);
+        let mut mounted = Vec::new();
+        for folder in folders {
+            if !paths::is_child(folder, &root) || paths::has_unsafe_segments(folder) {
+                continue;
+            }
+            for target in self.expand_storage_alias_paths(folder) {
+                // /sdcard 和 /storage/self/primary 是主视图的符号链接，跟随主视图生效。
+                if !target.starts_with(&root) && !target.starts_with("/mnt/") {
+                    continue;
+                }
+                if !fs::is_directory(&target) {
+                    continue;
+                }
+                let Ok(path) = std::ffi::CString::new(target.as_str()) else {
+                    continue;
+                };
+                // SAFETY: 所有参数均为调用期间有效的 NUL 结尾字符串，挂载传播已隔离。
+                let result = unsafe {
+                    libc::mount(
+                        c"srx_blacklist".as_ptr(),
+                        path.as_ptr(),
+                        c"tmpfs".as_ptr(),
+                        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                        c"mode=000,uid=0,gid=0,size=4096".as_ptr().cast(),
+                    )
+                };
+                if result == 0 {
+                    mounted.push(target);
+                } else {
+                    log::warn!(
+                        "blacklist mount failed pkg={} target={} error={}",
+                        self.package_name,
+                        target,
+                        std::io::Error::last_os_error()
+                    );
+                    if target == *folder {
+                        crate::fuse_session::detach_round_mount_targets(&mounted);
+                        return false;
+                    }
+                }
+            }
+        }
+        for target in mounted {
+            self.record_mounted_target(&target);
+        }
+        true
+    }
+
     pub fn apply_sdcard_redirect(
         &mut self,
         allowed_real_paths: &[String],

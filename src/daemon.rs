@@ -2030,6 +2030,7 @@ fn build_request(
         path_mappings,
         sandboxed_paths,
         read_only_paths,
+        blacklisted_paths,
         is_mapping_mode_only,
     ) = match snapshot.resolve_profile(&proc.package_name, proc.uid) {
         Some(resolved) => (
@@ -2041,6 +2042,7 @@ fn build_request(
             resolved.path_mappings,
             resolved.sandboxed_paths,
             resolved.read_only_paths,
+            resolved.blacklisted_paths,
             resolved.is_mapping_mode_only,
         ),
         None if is_monitor_only => (
@@ -2052,12 +2054,14 @@ fn build_request(
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             false,
         ),
         None => (
             MountOperation::Disable,
             platform::user_id_from_uid(proc.uid),
             String::new(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -2079,6 +2083,7 @@ fn build_request(
         path_mappings,
         sandboxed_paths,
         read_only_paths,
+        blacklisted_paths,
         is_mapping_mode_only,
         is_monitor_only,
         storage_backend_mode: if is_monitor_only {

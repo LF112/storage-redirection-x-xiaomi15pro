@@ -15,6 +15,9 @@ fn with_default_fields(mut value: serde_json::Value) -> serde_json::Value {
         for profile in users.values_mut() {
             if let Some(profile) = profile.as_object_mut() {
                 profile
+                    .entry("blacklisted_paths")
+                    .or_insert_with(|| serde_json::json!([]));
+                profile
                     .entry("excluded_real_paths")
                     .or_insert_with(|| serde_json::json!([]));
             }

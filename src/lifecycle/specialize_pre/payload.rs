@@ -12,6 +12,7 @@ pub(super) struct CompanionMountRequest<'a> {
     pub(super) excluded_real_paths: &'a [String],
     pub(super) sandboxed_paths: &'a [String],
     pub(super) read_only_paths: &'a [String],
+    pub(super) blacklisted_paths: &'a [String],
     pub(super) path_mappings: &'a [PathMapping],
     pub(super) is_mapping_mode_only: bool,
     pub(super) is_monitor_only: bool,
@@ -53,6 +54,9 @@ impl crate::fuse_redirect::MountRequestFields for CompanionMountRequest<'_> {
     fn read_only_paths(&self) -> &[String] {
         self.read_only_paths
     }
+    fn blacklisted_paths(&self) -> &[String] {
+        self.blacklisted_paths
+    }
     fn path_mappings(&self) -> &[PathMapping] {
         self.path_mappings
     }
@@ -86,6 +90,7 @@ pub(super) fn build_companion_request_payload(request: &CompanionMountRequest<'_
         "excluded_real_paths": request.excluded_real_paths,
         "sandboxed_paths": request.sandboxed_paths,
         "read_only_paths": request.read_only_paths,
+        "blacklisted_paths": request.blacklisted_paths,
         "mapping_mode_only": request.is_mapping_mode_only,
         "monitor_only": request.is_monitor_only,
         "path_mappings": mappings,

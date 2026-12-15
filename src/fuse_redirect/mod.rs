@@ -321,6 +321,7 @@ enum DirectorySourceState {
 }
 
 struct CachedDirCandidates {
+    policy_fingerprint: u64,
     created_at: Instant,
     estimated_bytes: usize,
     candidates: Vec<DirEntryCandidate>,

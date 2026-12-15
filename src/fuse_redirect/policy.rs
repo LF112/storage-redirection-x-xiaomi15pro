@@ -311,7 +311,7 @@ pub(super) struct RedirectPolicy {
     ///
     /// 同样与请求无关，构造期算好可免去每次判定里的 `format!` 与 `to_string_lossy`。
     shared_public_roots: [String; 3],
-    /// 六套规则（放行/排除/只读/只读排除/沙箱/沙箱排除）归一化后的字面量路径全集，
+    /// 放行、只读、沙盒及其排除规则和黑名单归一化后的字面量路径全集，
     /// 供 `children_route_uniformly` 做目录级短路判定。
     all_literal_rule_paths: Vec<String>,
     /// 任一规则或映射含通配符时为真：通配与文本前缀关系不可靠，目录级短路直接放弃。
@@ -325,6 +325,7 @@ pub(super) struct RedirectPolicy {
     sandboxed_excluded_index: RuleIndex,
     read_only_index: RuleIndex,
     read_only_excluded_index: RuleIndex,
+    blacklisted_index: RuleIndex,
     pub(super) path_mappings: Vec<PathMapping>,
     pub(super) is_mapping_mode_only: bool,
     pub(super) is_monitor_only: bool,
@@ -835,6 +836,7 @@ impl RedirectPolicy {
         let sandboxed_index = RuleIndex::new(&sandboxed_paths);
         let sandboxed_excluded_index = RuleIndex::new(&sandboxed_excluded_paths);
         let read_only_index = RuleIndex::new(&read_only_paths);
+        let blacklisted_paths = super::normalize_rule_list(config.blacklisted_paths, user_id);
         let read_only_excluded_index = RuleIndex::new(&read_only_excluded_paths);
         // 判定期常量上移（见字段文档）：这两组根与请求无关，只在策略建成时算一次。
         let own_private_roots = [
@@ -852,6 +854,7 @@ impl RedirectPolicy {
             .chain(excluded_real_paths.iter())
             .chain(read_only_paths.iter())
             .chain(read_only_excluded_paths.iter())
+            .chain(blacklisted_paths.iter())
             .chain(sandboxed_paths.iter())
             .chain(sandboxed_excluded_paths.iter())
             .cloned()
@@ -888,6 +891,7 @@ impl RedirectPolicy {
             sandboxed_excluded_index,
             read_only_index,
             read_only_excluded_index,
+            blacklisted_index: RuleIndex::new(&blacklisted_paths),
             path_mappings,
             is_mapping_mode_only: config.is_mapping_mode_only,
             is_monitor_only: config.is_monitor_only,
@@ -925,6 +929,26 @@ impl RedirectPolicy {
         self.deny_all
     }
 
+    pub(super) fn is_hidden_rel(&self, rel: &str) -> bool {
+        let isolate_foreign = !self.is_mapping_mode_only && !self.allowed_real_paths.is_empty();
+        if self.blacklisted_index.exact.is_empty() && !isolate_foreign {
+            return false;
+        }
+        // 只对当前应用的视图生效。完整隔离只放行本用户路径，黑名单按相同相对路径匹配。
+        if self.view_lifted
+            && let Some(child) = paths::foreign_storage_child(rel, self.user_id)
+        {
+            return isolate_foreign
+                || self
+                    .blacklisted_index
+                    .matches_exact(&paths::join(&self.storage_root, child));
+        }
+        !self.blacklisted_index.exact.is_empty()
+            && self
+                .blacklisted_index
+                .matches_exact(&self.storage_path_for_rel(rel))
+    }
+
     pub(super) fn backend_for_relative(
         &self,
         rel: &str,
@@ -937,8 +961,8 @@ impl RedirectPolicy {
 
     /// 视图根上提后，视图根下非本用户子树（`obb`、其它用户号）的直通解析。
     ///
-    /// 这些子树在基线视图里是**普通目录**（不是独立挂载），必须能读到；它们在重定向视图里
-    /// 没有对应后端，所以直通到系统视图，不经过任何重定向规则。
+    /// 这些子树在重定向视图里没有对应后端。`is_hidden_rel` 先检查目录可见性，
+    /// 其余条目直通到系统视图。
     ///
     /// 路径必须按"每个用户各自一个视图根"来落：
     /// - `obb` 属于**本用户**的 emulated 根 → `/mnt/user/<self>/emulated/obb/...`；
@@ -1086,6 +1110,9 @@ impl RedirectPolicy {
         if self.deny_all {
             return None;
         }
+        if self.is_hidden_rel(rel) {
+            return None;
+        }
         // P5-c：视图根上提后，每个请求的相对路径都多一段 `<user>`。剥掉本用户段后与原口径
         // 等价（`p5 probe diff = 0` 已真机验证）。
         //
@@ -1117,6 +1144,12 @@ impl RedirectPolicy {
         let resolved_storage_path = paths::normalize(&storage_path);
         let decision = self.backend_decision(&resolved_storage_path, operation);
         let own_mapping_target = decision.own_mapping_target.as_deref();
+        // 折叠私有 sdcard 前缀或解析映射后，再验证实际目标，防止从别名读入。
+        if self.blacklisted_index.matches_exact(&resolved_storage_path)
+            || own_mapping_target.is_some_and(|path| self.blacklisted_index.matches_exact(path))
+        {
+            return None;
+        }
         if own_mapping_target.is_some() {
             // 本应用经自身映射访问了该视图路径：登记交接信号。应用随后通过
             // FileProvider 等机制把该路径交给其它应用时，对方会话可以据此在
@@ -1192,6 +1225,7 @@ impl RedirectPolicy {
             && has_recent_cross_app_handoff(&resolved_storage_path)
             && !backend.exists()
             && let Some(alias_target) = self.resolve_cross_app_read_alias(&resolved_storage_path)
+            && !self.blacklisted_index.matches_exact(&alias_target)
             && let Some(alias_backend) =
                 self.backend_path_for_storage(&alias_target, BackendKind::Real)
             && alias_backend.exists()

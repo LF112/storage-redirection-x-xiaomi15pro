@@ -118,7 +118,7 @@ pub fn log_diag_redirect_decision(
         return;
     }
     match redirect_result.action {
-        RedirectAction::DenyReadOnly => {}
+        RedirectAction::DenyReadOnly | RedirectAction::DenyHiddenPath => {}
         RedirectAction::Redirect if !should_log_redirect_sample(op_name) => return,
         RedirectAction::Allow
             if !should_log_by_step(&ALLOW_DECISION_LOG_COUNT, ALLOW_DECISION_LOG_STEP) =>
@@ -139,6 +139,7 @@ pub fn log_diag_redirect_decision(
         RedirectAction::Redirect => "redirect",
         RedirectAction::Allow => "allow",
         RedirectAction::DenyReadOnly => "deny-readonly",
+        RedirectAction::DenyHiddenPath => "deny-hidden-path",
     };
     let target_path = if redirect_result.new_path.is_empty() {
         "<none>"

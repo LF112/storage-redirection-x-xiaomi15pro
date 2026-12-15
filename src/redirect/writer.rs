@@ -120,7 +120,7 @@ pub fn is_path_in_caller_mapping_request(path: &str, mappings: &[PathMapping]) -
         .any(|mapping| paths::child_suffix(path, &mapping.request_path).is_some())
 }
 
-/// 该调用方是否没有任何路径规则（放行/排除/只读/只读排除/沙箱五套列表全空）。
+/// 该调用方是否没有任何路径规则（放行/排除/只读/只读排除/沙箱/黑名单均为空）。
 ///
 /// cursor 行过滤的「整库同判」需要它：只有没有任何规则时，一个目录下的所有行才
 /// 必然得到同一个判定；映射不在这组列表里，由 [`get_caller_mappings`] 单独判定。
@@ -131,6 +131,49 @@ pub fn caller_has_no_path_rules(caller_package: &str, caller_uid: i32) -> bool {
             && cache.sandboxed_paths.is_empty()
             && cache.read_only_paths.is_empty()
             && cache.read_only_excluded_paths.is_empty()
+            && cache.blacklisted_paths.is_empty()
+    })
+}
+
+pub fn caller_has_media_visibility_rules(caller_package: &str, caller_uid: i32) -> bool {
+    with_cached_caller_allowed_cache(caller_package, caller_uid, |cache| {
+        !cache.blacklisted_paths.is_empty() || cache.isolate_foreign_storage
+    })
+}
+
+pub fn is_path_hidden_for_caller(path: &str, caller_package: &str, caller_uid: i32) -> bool {
+    with_cached_caller_allowed_cache(caller_package, caller_uid, |cache| {
+        if cache.blacklisted_paths.is_empty() && !cache.isolate_foreign_storage {
+            return false;
+        }
+        let user_id = platform::user_id_from_uid(caller_uid);
+        let collapsed;
+        let path = if paths::needs_dot_segment_collapse(path) {
+            collapsed = paths::collapse_dot_segments(path);
+            collapsed.as_str()
+        } else {
+            path
+        };
+        let mut resolved = paths::normalize(path);
+        // 无用户号的别名指向调用方自身。显式的 /storage/emulated/0 则属于主用户。
+        if user_id != 0
+            && (path.starts_with("/sdcard/") || path.starts_with("/storage/self/primary/"))
+        {
+            resolved = paths::resolve_user_path(&resolved, user_id);
+        }
+        if let Some(child) = resolved
+            .strip_prefix(paths::STORAGE_EMULATED_PREFIX)
+            .and_then(|rel| paths::foreign_storage_child(rel, user_id))
+        {
+            if cache.isolate_foreign_storage {
+                return true;
+            }
+            resolved = paths::join(&paths::storage_user_root_for_user(user_id), child);
+        }
+        cache
+            .blacklisted_paths
+            .iter()
+            .any(|root| paths::is_same_or_child(&resolved, root))
     })
 }
 
@@ -669,6 +712,8 @@ fn refresh_caller_real_paths_cache(
     cache.sandboxed_paths.clear();
     cache.read_only_paths.clear();
     cache.read_only_excluded_paths.clear();
+    cache.blacklisted_paths.clear();
+    cache.isolate_foreign_storage = false;
 
     if caller_package.is_empty() || caller_uid < ANDROID_APP_UID_START {
         return;
@@ -685,6 +730,9 @@ fn refresh_caller_real_paths_cache(
             expand_wildcard_mount_fallback_rules(profile.allowed_real_paths, caller_uid, false);
         cache.excluded_real_paths = profile.excluded_real_paths;
         cache.sandboxed_paths = profile.sandboxed_paths;
+        cache.blacklisted_paths = profile.blacklisted_paths;
+        cache.isolate_foreign_storage =
+            !profile.is_mapping_mode_only && !cache.allowed_real_paths.is_empty();
         cache.read_only_paths = expand_wildcard_mount_fallback_rules(
             profile.read_only_paths,
             caller_uid,
@@ -693,6 +741,10 @@ fn refresh_caller_real_paths_cache(
     }
     let user_id = platform::user_id_from_uid(caller_uid);
     let storage_root = paths::storage_user_root_for_user(user_id);
+    if cache.blacklisted_paths.is_empty() {
+        cache.blacklisted_paths =
+            config.get_user_blacklisted_paths_in_raw_config(caller_package, user_id);
+    }
     append_raw_profile_paths(
         &mut cache.sandboxed_paths,
         config.get_user_sandboxed_paths_in_raw_config(caller_package, user_id),
@@ -901,6 +953,8 @@ struct CallerAllowedCache {
     sandboxed_paths: Vec<String>,
     read_only_paths: Vec<String>,
     read_only_excluded_paths: Vec<String>,
+    blacklisted_paths: Vec<String>,
+    isolate_foreign_storage: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -952,6 +1006,8 @@ thread_local! {
         sandboxed_paths: Vec::new(),
         read_only_paths: Vec::new(),
         read_only_excluded_paths: Vec::new(),
+        blacklisted_paths: Vec::new(),
+        isolate_foreign_storage: false,
     }) };
 }
 

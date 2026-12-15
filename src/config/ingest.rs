@@ -309,6 +309,20 @@ pub fn parse_app_config(state: &mut SettingsState, package_name: &str, json_cont
     true
 }
 
+pub(super) fn parse_blacklisted_paths(value: Option<&Value>, storage_root: &str) -> Vec<String> {
+    let mut paths: Vec<_> = value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|raw| !raw.contains(['*', '?', '\0']) && !paths::has_unsafe_segments(raw.trim()))
+        .map(|raw| resolve_allowed_path_for_user(raw, storage_root))
+        .filter(|path| crate::platform::paths::is_child(path, storage_root))
+        .collect();
+    normalize_paths(&mut paths);
+    paths
+}
+
 /// 解析单个用户的 profile：开关位、放行/排除/沙盒/只读列表与映射表。
 ///
 /// 无效规则逐条告警并跳过，不让单条脏数据拖垮整个应用的配置加载。
@@ -324,6 +338,7 @@ fn parse_user_profile(
         excluded_real_paths: Vec::new(),
         sandboxed_paths: Vec::new(),
         read_only_paths: Vec::new(),
+        blacklisted_paths: Vec::new(),
         path_mappings: Vec::new(),
     };
 
@@ -340,6 +355,14 @@ fn parse_user_profile(
     }
 
     let storage_root = crate::platform::paths::storage_user_root_for_user(user_id);
+
+    // 黑名单在真实存储视图上生效。保存在配置中的其他模式规则暂不参与路由。
+    if user_obj.get("blacklist_mode").and_then(Value::as_bool) == Some(true) {
+        user_profile.is_mapping_mode_only = true;
+        user_profile.blacklisted_paths =
+            parse_blacklisted_paths(user_obj.get("blacklisted_paths"), &storage_root);
+        return user_profile;
+    }
 
     if let Some(paths_value) = user_obj.get("allowed_real_paths")
         && let Some(paths_list) = paths_value.as_array()

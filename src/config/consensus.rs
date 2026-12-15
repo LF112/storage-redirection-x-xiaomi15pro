@@ -102,7 +102,9 @@ fn is_user_profile_equivalent(left: &UserProfile, right: &UserProfile) -> bool {
     if !path_lists_equal_ignore_case(&left.sandboxed_paths, &right.sandboxed_paths) {
         return false;
     }
-    if !path_lists_equal_ignore_case(&left.read_only_paths, &right.read_only_paths) {
+    if !path_lists_equal_ignore_case(&left.read_only_paths, &right.read_only_paths)
+        || !path_lists_equal_ignore_case(&left.blacklisted_paths, &right.blacklisted_paths)
+    {
         return false;
     }
 

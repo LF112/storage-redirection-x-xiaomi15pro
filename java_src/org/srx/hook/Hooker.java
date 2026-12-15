@@ -195,7 +195,7 @@ public class Hooker {
       Object[] actualArgs = unwrapArgs(args);
       logQueryArgs(this, actualArgs, callerUid);
       SelectionPatch.apply(args, actualArgs, callerUid);
-      ProjectionPatch projectionPatch = ProjectionPatch.apply(args, actualArgs);
+      ProjectionPatch projectionPatch = ProjectionPatch.apply(args, actualArgs, callerUid);
       boolean allowMissingMappedTarget = isSingleItemQuery(actualArgs);
       Object result;
       enterProviderInternalCall();
@@ -271,6 +271,16 @@ public class Hooker {
             target instanceof Method
                 ? parseOpenRequest(((Method) target).getName(), actualArgs)
                 : null;
+        // 旧 URI 仍可直接交给 MediaProvider，必须先检查行路径，再走外部所有者的直通分支。
+        if (open != null
+            && "media".equals(open.uri.getAuthority())
+            && hasMediaVisibilityRules(callerUid)) {
+          String path = queryDataPath(providerReceiver(args), open.uri, true);
+          if (path != null && shouldHideCursorPath(path, callerUid)) {
+            closeQuietly(takeRecentMediaSourceFd(callerUid));
+            throw new FileNotFoundException(open.uri.toString());
+          }
+        }
         if (open != null
             && "media".equals(open.uri.getAuthority())
             && isSingleItemMediaUri(open.uri)
@@ -2510,6 +2520,8 @@ public class Hooker {
   }
 
   private static native String filterPath(String path, int callerUid);
+
+  private static native boolean hasMediaVisibilityRules(int callerUid);
 
   private static native boolean shouldHideCursorPath(String path, int callerUid);
 
@@ -5765,8 +5777,8 @@ public class Hooker {
 
   private static final class ProjectionPatch {
     static final ProjectionPatch NONE = new ProjectionPatch(null);
-    private static final Pattern FILE_ITEM_PATH =
-        Pattern.compile("/[^/]+/(?:file|downloads|(?:images|audio|video)/media)/[0-9]+");
+    private static final Pattern FILE_PATH =
+        Pattern.compile("/[^/]+/(?:file|downloads|(?:images|audio|video)/media)(/[0-9]+)?/?");
     private static final Pattern COLUMN_NAME = Pattern.compile("[A-Za-z_][A-Za-z_0-9]*");
     final String[] visibleColumns;
 
@@ -5774,14 +5786,15 @@ public class Hooker {
       this.visibleColumns = visibleColumns;
     }
 
-    static ProjectionPatch apply(Object[] rawArgs, Object[] actualArgs) {
+    static ProjectionPatch apply(Object[] rawArgs, Object[] actualArgs, int callerUid) {
       try {
         if (actualArgs == null || actualArgs.length < 2 || !(actualArgs[1] instanceof String[]))
           return NONE;
         String[] projection = (String[]) actualArgs[1];
         if (projection.length == 0
             || hasPathColumn(projection)
-            || (!hasIdColumn(projection) && !isFileItemMetadata(actualArgs[0], projection))) {
+            || (!hasIdColumn(projection)
+                && !isFileMetadata(actualArgs[0], projection, callerUid))) {
           return NONE;
         }
         String[] patched = Arrays.copyOf(projection, projection.length + 1);
@@ -5793,19 +5806,18 @@ public class Hooker {
       }
     }
 
-    private static boolean isFileItemMetadata(Object target, String[] columns) {
+    private static boolean isFileMetadata(Object target, String[] columns, int callerUid) {
       if (!(target instanceof android.net.Uri)) return false;
       android.net.Uri uri = (android.net.Uri) target;
       String path = uri.getEncodedPath();
-      if (!"media".equals(uri.getAuthority())
-          || path == null
-          || !FILE_ITEM_PATH.matcher(path).matches()) {
-        return false;
-      }
+      if (!"media".equals(uri.getAuthority()) || path == null) return false;
+      Matcher match = FILE_PATH.matcher(path);
+      if (!match.matches()) return false;
       for (String column : columns) {
         if (column == null || !COLUMN_NAME.matcher(column).matches()) return false;
       }
-      return true;
+      // 只取文件名、相册名等列的集合查询也要按路径逐行过滤。聚合表达式保留原投影。
+      return match.group(1) != null || hasMediaVisibilityRules(callerUid);
     }
 
     private static boolean hasPathColumn(String[] columns) {

@@ -1,4 +1,5 @@
-// Zygisk 应用主线程只观测挂载就绪，不阻塞等待；Hyos 同步请求使用 companion 给出的预算。
+// 有目录可见性限制的普通应用必须等挂载生效，给 AMS 启动流程预留时间。
+pub(crate) const VISIBILITY_MOUNT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub(crate) const POST_SPECIALIZE_SLOW_MS: i64 = 20;
 

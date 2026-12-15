@@ -1,5 +1,6 @@
 use super::companion_mount::execute_companion_mount_request;
 use super::companion_request::{CompanionMountRequest, parse_companion_mount_request};
+use super::visibility_mount::VisibilityMount;
 use crate::logging::Logger;
 use crate::platform::companion_socket;
 use crate::platform::fs;
@@ -25,17 +26,22 @@ pub fn run_companion_pipeline(client_fd: c_int) {
     if !companion_socket::configure(client_fd, 10) {
         return;
     }
-    let Ok((1, caller, None)) = companion_socket::receive(client_fd, &mut request_type) else {
+    let Ok((1, caller, signal)) = companion_socket::receive(client_fd, &mut request_type) else {
         log::error!("request type read failed");
         write_status(client_fd, 0);
         return;
     };
+    // 只有特化前的挂载请求可以附带一次性同步页，解析负载后再校验目标 PID。
+    if signal.is_some() && (request_type[0] != b'M' || caller.uid != 0) {
+        write_status(client_fd, 0);
+        return;
+    }
     match request_type[0] {
         b'F' => {
             handle_fchown_request(client_fd, &caller);
         }
         b'M' => {
-            handle_mount_request(client_fd, &caller);
+            handle_mount_request(client_fd, &caller, signal);
         }
         b'H' => {
             let ok = super::hyos::handle_request(client_fd, &caller);
@@ -269,7 +275,11 @@ fn daemon_comm_matches(pid: i32) -> bool {
     fs::read_to_string(comm_path).is_ok_and(|comm| comm.trim() == "srx_daemon")
 }
 
-fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
+fn handle_mount_request(
+    client_fd: c_int,
+    caller: &libc::ucred,
+    signal: Option<std::os::fd::OwnedFd>,
+) {
     let Some(payload_len) = read_payload_length(client_fd) else {
         // 连请求都没读完就回执：对端已经半途放弃，写不进去也无妨，但协议纪律是
         // 「每一条分支都给结论」，漏掉这条会让应用侧的失败永远无法定位。
@@ -317,6 +327,21 @@ fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
         return;
     }
 
+    let signal = match signal
+        .map(|fd| VisibilityMount::map(&fd.into()))
+        .transpose()
+    {
+        Ok(signal) => signal,
+        Err(error) => {
+            log::warn!(
+                "invalid visibility signal pid={} err={}",
+                request.pid,
+                error
+            );
+            write_status(client_fd, 0);
+            return;
+        }
+    };
     if !request.package_name.is_empty() {
         Logger::init(Some(&request.package_name));
     }
@@ -326,6 +351,9 @@ fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
     log_mount_request(&request);
 
     let status = i32::from(execute_companion_mount_request(&request));
+    if let Some(signal) = signal {
+        signal.complete(status == 1);
+    }
     // 结论仍按协议写回（4 字节状态），但对 `'M'` 请求它已经是**尽力而为**：应用侧发完即关，
     // 那条连接在应用进程里不存在了（为什么必须这样，见 `mount_request` 模块头注释——SELinux
     // 域迁移让应用侧永远读不到）。因此 `EPIPE` 是常态而非故障，只记 debug；应用侧的结论改用

@@ -49,6 +49,7 @@ fn denied_fuse_operations_keep_the_executor_and_actual_failure() {
         excluded_real_paths: vec![],
         sandboxed_paths: vec![],
         read_only_paths: vec![],
+        blacklisted_paths: vec![],
         path_mappings: vec![],
         is_mapping_mode_only: false,
         is_monitor_only: true,

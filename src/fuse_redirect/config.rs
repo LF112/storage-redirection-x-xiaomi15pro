@@ -176,6 +176,8 @@ pub struct FuseRedirectConfig {
     pub excluded_real_paths: Vec<String>,
     pub sandboxed_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blacklisted_paths: Vec<String>,
     pub path_mappings: Vec<PathMapping>,
     pub is_mapping_mode_only: bool,
     /// 是否为未配置重定向应用的监视专用直通会话。
@@ -221,6 +223,7 @@ pub trait MountRequestFields {
     fn excluded_real_paths(&self) -> &[String];
     fn sandboxed_paths(&self) -> &[String];
     fn read_only_paths(&self) -> &[String];
+    fn blacklisted_paths(&self) -> &[String];
     fn path_mappings(&self) -> &[PathMapping];
     fn is_mapping_mode_only(&self) -> bool;
     fn is_monitor_only(&self) -> bool;
@@ -246,6 +249,7 @@ pub fn fuse_config_from_request<R: MountRequestFields + ?Sized>(
         excluded_real_paths: request.excluded_real_paths().to_vec(),
         sandboxed_paths: request.sandboxed_paths().to_vec(),
         read_only_paths: request.read_only_paths().to_vec(),
+        blacklisted_paths: request.blacklisted_paths().to_vec(),
         path_mappings: request.path_mappings().to_vec(),
         is_mapping_mode_only: request.is_mapping_mode_only(),
         is_monitor_only: request.is_monitor_only(),
@@ -3001,13 +3005,14 @@ pub fn mount_request_has_policy_rules<R: MountRequestFields + ?Sized>(request: &
 /// 仅映射模式的决策分支（`RedirectPolicy::backend_decision`）不读这两组索引。残留它们
 /// 既不会改变仅映射模式的应用行为，又会把应用拉进模块 FUSE 视图——宿主视图接管私有
 /// `sdcard` 子目录后，折叠与读口径删除都会变成真实存储根的越权通道（2026-11-27 公开
-/// issue #21）。因此仅映射请求只按映射、沙盒与只读三类规则判定。
+/// issue #21）。因此仅映射请求只按映射、沙盒、只读与黑名单规则判定。
 fn has_effective_path_rules<R: MountRequestFields + ?Sized>(request: &R) -> bool {
     let isolation_only_rules =
         !request.allowed_real_paths().is_empty() || !request.excluded_real_paths().is_empty();
     (!request.path_mappings().is_empty()
         || !request.sandboxed_paths().is_empty()
-        || !request.read_only_paths().is_empty())
+        || !request.read_only_paths().is_empty()
+        || !request.blacklisted_paths().is_empty())
         || (!request.is_mapping_mode_only() && isolation_only_rules)
 }
 

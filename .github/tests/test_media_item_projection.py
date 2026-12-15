@@ -18,13 +18,15 @@ class MediaItemProjectionTest(unittest.TestCase):
         source = (ROOT / "java_src/org/srx/hook/Hooker.java").read_text(encoding="utf8")
         fixture = """
 import java.util.Arrays;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 public class ProjectionTest {
+    static boolean hasMediaVisibilityRules(int callerUid) { return callerUid == 10123; }
     static void check(String path, String[] columns, boolean shouldPatch, boolean nested) {
         Object uri = new android.net.Uri(path);
         Object[] args = {uri, columns, null, null};
         Object[] raw = nested ? new Object[]{args} : new Object[]{new Object(), uri, columns, null, null};
-        ProjectionPatch patch = ProjectionPatch.apply(raw, args);
+        ProjectionPatch patch = ProjectionPatch.apply(raw, args, 10124);
         assert (patch.visibleColumns != null) == shouldPatch : path + Arrays.toString(columns);
         assert (nested ? ((Object[]) raw[0])[1] : raw[2]) == args[1];
         if (shouldPatch) {

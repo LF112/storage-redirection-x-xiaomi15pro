@@ -9,6 +9,7 @@ mod mount_request;
 mod mount_timing;
 mod specialize_post;
 mod specialize_pre;
+mod visibility_mount;
 
 use crate::java_hook;
 use crate::logging::Logger;
@@ -35,6 +36,7 @@ pub struct RuntimeFlow {
     is_mapping_mode_only: bool,
     is_mount_applied: bool,
     is_mount_request_sent: bool,
+    visibility_mount: Option<std::io::Result<visibility_mount::VisibilityMount>>,
     deferred_mount_payload: String,
     is_system_writer_hook_redirect: bool,
     should_install_app_redirect_hook: bool,
@@ -72,6 +74,7 @@ impl RuntimeFlow {
             is_mapping_mode_only: false,
             is_mount_applied: false,
             is_mount_request_sent: false,
+            visibility_mount: None,
             deferred_mount_payload: String::new(),
             is_system_writer_hook_redirect: false,
             should_install_app_redirect_hook: false,

@@ -31,7 +31,8 @@
 //! socket 带过域边界，也不再把"读不到"包装成"没有结论"。应用侧的就位判定回到一次性
 //! 观测（见 `specialize_post::conclude_mount_readiness` 的判据说明），执行方的结论由
 //! 执行方自己记（`perf companion mount ... ok=` / `companion fuse view unavailable
-//! reason=`），两边各自诚实。
+//! reason=`）。需要在应用首次读取之前完成的目录可见性规则，通过 `visibility_mount`
+//! 的共享内存单独同步，连接和描述符仍在 pre 阶段关闭。
 
 use crate::zygisk::abi;
 
@@ -39,7 +40,11 @@ use crate::zygisk::abi;
 ///
 /// 返回是否**完整写出**。调用方只用它区分"请求发出去了"与"根本没发"（perf 里的
 /// `mount_sent`），不要把它当成挂载结论。
-pub(crate) fn send_mount_request(api: Option<&abi::Api>, payload: &str) -> bool {
+pub(crate) fn send_mount_request(
+    api: Option<&abi::Api>,
+    payload: &str,
+    signal_fd: Option<i32>,
+) -> bool {
     let Some(api) = api else {
         return false;
     };
@@ -55,7 +60,7 @@ pub(crate) fn send_mount_request(api: Option<&abi::Api>, payload: &str) -> bool 
 
     let payload_len = payload.len() as u32;
     let sent = crate::platform::companion_socket::configure(fd, 10)
-        && crate::platform::companion_socket::send(fd, b"M", None)
+        && crate::platform::companion_socket::send(fd, b"M", signal_fd)
         && crate::platform::companion_socket::send(fd, &payload_len.to_ne_bytes(), None)
         && crate::platform::companion_socket::send(fd, payload.as_bytes(), None);
     // 立刻关闭：AF_UNIX 流式 socket 上，已写出的字节留在对端接收队列里，关闭本端不影响
@@ -68,8 +73,9 @@ pub(crate) fn send_mount_request(api: Option<&abi::Api>, payload: &str) -> bool 
         return false;
     }
     log::info!(
-        "companion req sent payload={} (fire-and-forget)",
-        payload.len()
+        "companion req sent payload={} visibility_sync={}",
+        payload.len(),
+        signal_fd.is_some()
     );
     true
 }

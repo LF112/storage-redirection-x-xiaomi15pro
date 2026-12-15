@@ -149,5 +149,6 @@ fn action_text(decision: &RedirectDecision) -> &'static str {
         RedirectAction::Allow => "allow",
         RedirectAction::Redirect => "redirect",
         RedirectAction::DenyReadOnly => "deny-readonly",
+        RedirectAction::DenyHiddenPath => "deny-hidden-path",
     }
 }

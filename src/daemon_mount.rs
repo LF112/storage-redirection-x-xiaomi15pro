@@ -61,6 +61,7 @@ pub struct MountRequest {
     pub path_mappings: Vec<PathMapping>,
     pub sandboxed_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    pub blacklisted_paths: Vec<String>,
     pub is_mapping_mode_only: bool,
     pub is_monitor_only: bool,
     pub storage_backend_mode: crate::config::StorageBackendMode,
@@ -102,6 +103,9 @@ impl crate::fuse_redirect::MountRequestFields for MountRequest {
     }
     fn read_only_paths(&self) -> &[String] {
         &self.read_only_paths
+    }
+    fn blacklisted_paths(&self) -> &[String] {
+        &self.blacklisted_paths
     }
     fn path_mappings(&self) -> &[crate::domain::PathMapping] {
         &self.path_mappings
@@ -1272,6 +1276,8 @@ fn handle_child_process(
         true
     } else if request.is_monitor_only {
         planner.ensure_mount_namespace_prepared()
+    } else if !request.blacklisted_paths.is_empty() {
+        planner.apply_blacklisted_paths(&request.blacklisted_paths)
     } else if request.is_mapping_mode_only {
         planner.apply_path_mappings_only(
             &request.path_mappings,
@@ -1363,6 +1369,7 @@ fn handle_child_process(
         // 重建后再采一次，与 before_clear 对照，判断重载是否真的换掉了视图根最上层。
         log_reload_view_root_stack(request, "after_mount");
         if !cleared_system_view_before_preattach
+            && request.blacklisted_paths.is_empty()
             && crate::system_fuse_view::should_clear_system_fuse_view_for_platform()
         {
             crate::system_fuse_view::clear_system_fuse_view_for_package(
@@ -1406,10 +1413,15 @@ fn handle_child_process(
         } else {
             Vec::new()
         };
-        let restored_own_private = planner.restore_own_private_system_view(
-            &private_skip_roots,
-            !request.is_mapping_mode_only && !request.is_monitor_only,
-        );
+        // 黑名单没有私有目录重定向，恢复整棵私有目录会盖住子目录的黑名单。
+        let restored_own_private = if request.blacklisted_paths.is_empty() {
+            planner.restore_own_private_system_view(
+                &private_skip_roots,
+                !request.is_mapping_mode_only && !request.is_monitor_only,
+            )
+        } else {
+            0
+        };
         log::info!(
             "own private system view restored count={} pkg={} pid={}",
             restored_own_private,

@@ -256,6 +256,10 @@ where
         is_system_writer,
         flags,
     );
+    if redirect_result.action == RedirectAction::DenyHiddenPath {
+        runtime::set_errno(libc::ENOENT);
+        return -1;
+    }
     if redirect_result.is_denied() {
         return deny_read_only_open(
             hub,
@@ -390,6 +394,10 @@ where
         is_system_writer,
         flags,
     );
+    if redirect_result.action == RedirectAction::DenyHiddenPath {
+        runtime::set_errno(libc::ENOENT);
+        return -1;
+    }
     if redirect_result.is_denied() {
         return deny_read_only_open(
             hub,
@@ -712,6 +720,17 @@ fn resolve_open_redirect_path(
     is_system_writer: bool,
     flags: c_int,
 ) -> RedirectDecision {
+    // 读取通常跳过系统代写重定向，仍须在打开原路径前检查调用方的目录可见性。
+    if is_system_writer
+        && crate::hook::is_current_caller_scope_active()
+        && crate::redirect::writer::is_path_hidden_for_caller(
+            from_path,
+            &hub.get_current_caller_package(),
+            hub.get_current_caller_uid(),
+        )
+    {
+        return RedirectDecision::hidden_path(from_path);
+    }
     if is_system_writer
         && !monitor::has_write_intent_flags(flags)
         && let Some(fd) = super::super::context::scanned_file_fd(from_path)
@@ -739,6 +758,9 @@ fn resolve_open_redirect_path(
     if !should_redirect_open_operation(hub, is_system_writer, flags) {
         if hub.is_app_write_only() && !is_system_writer && !monitor::has_write_intent_flags(flags) {
             let mapping_read_result = process_redirect_path_for_read_fallback(hub, from_path);
+            if mapping_read_result.is_denied() {
+                return mapping_read_result;
+            }
             if mapping_read_result.is_redirect()
                 && should_allow_app_write_read_redirect(from_path, &mapping_read_result)
             {

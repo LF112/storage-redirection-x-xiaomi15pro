@@ -14,6 +14,7 @@ pub struct CompanionMountRequest {
     pub excluded_real_paths: Vec<String>,
     pub sandboxed_paths: Vec<String>,
     pub read_only_paths: Vec<String>,
+    pub blacklisted_paths: Vec<String>,
     pub path_mappings: Vec<PathMapping>,
     pub is_mapping_mode_only: bool,
     pub is_monitor_only: bool,
@@ -64,6 +65,9 @@ impl crate::fuse_redirect::MountRequestFields for CompanionMountRequest {
     }
     fn read_only_paths(&self) -> &[String] {
         &self.read_only_paths
+    }
+    fn blacklisted_paths(&self) -> &[String] {
+        &self.blacklisted_paths
     }
     fn path_mappings(&self) -> &[crate::domain::PathMapping] {
         &self.path_mappings
@@ -136,6 +140,7 @@ pub fn parse_companion_mount_request(payload: &str) -> Result<CompanionMountRequ
     request.excluded_real_paths = parse_allowed_real_paths(value.get("excluded_real_paths"));
     request.sandboxed_paths = parse_allowed_real_paths(value.get("sandboxed_paths"));
     request.read_only_paths = parse_allowed_real_paths(value.get("read_only_paths"));
+    request.blacklisted_paths = parse_allowed_real_paths(value.get("blacklisted_paths"));
     request.path_mappings = parse_path_mappings(value.get("path_mappings"));
 
     if request.pid <= 0 || request.uid < 0 || request.package_name.is_empty() {

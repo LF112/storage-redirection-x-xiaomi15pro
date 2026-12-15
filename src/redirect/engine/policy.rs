@@ -129,6 +129,13 @@ pub(super) fn process_system_writer_policy(
         is_write_operation,
     };
 
+    if writer::is_path_hidden_for_caller(pathname, caller_package, caller_uid) {
+        return trace.finish(
+            "hidden_path",
+            RedirectDecision::hidden_path(resolved_path),
+            SystemWriterPolicyTiming::default(),
+        );
+    }
     let mapping_result = evaluate_system_writer_mapping_stage(&context, &trace);
     let mapping_ms = mapping_result.mapping_ms;
     if let Some(decision) = mapping_result.decision {

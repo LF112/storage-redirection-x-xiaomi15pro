@@ -128,6 +128,7 @@ pub(super) fn apply_for_caller(
         request.excluded_real_paths = profile.excluded_real_paths;
         request.sandboxed_paths = profile.sandboxed_paths;
         request.read_only_paths = profile.read_only_paths;
+        request.blacklisted_paths = profile.blacklisted_paths;
         request.path_mappings = profile.path_mappings;
         request.is_mapping_mode_only = profile.is_mapping_mode_only;
     }

@@ -136,6 +136,11 @@ pub fn init(env: *mut JNIEnv, hooker_class: jclass) -> bool {
             fnPtr: filter_path as *mut _,
         },
         JNINativeMethod {
+            name: c"hasMediaVisibilityRules".as_ptr().cast_mut(),
+            signature: c"(I)Z".as_ptr().cast_mut(),
+            fnPtr: has_media_visibility_rules as *mut _,
+        },
+        JNINativeMethod {
             name: SHOULD_HIDE_CURSOR_PATH_NAME.as_ptr().cast_mut().cast(),
             signature: SHOULD_HIDE_CURSOR_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: should_hide_cursor_path as *mut _,
@@ -602,6 +607,14 @@ unsafe extern "C" fn filter_path(
         return new_jstring_utf8(env, HIDDEN_ROW_SENTINEL);
     }
     new_jstring_utf8(env, &rewritten)
+}
+
+unsafe extern "C" fn has_media_visibility_rules(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    caller_uid: jni_sys::jint,
+) -> jboolean {
+    crate::hook::has_media_visibility_rules_for_caller_uid(caller_uid)
 }
 
 unsafe extern "C" fn should_hide_cursor_path(
