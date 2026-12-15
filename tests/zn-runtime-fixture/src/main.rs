@@ -58,7 +58,7 @@ fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     assert!(
         args.len() >= 5,
-        "usage: zn-runtime-fixture <module.so> <package> <uid> <private|shared|disconnected|disabled> [write-path]"
+        "usage: zn-runtime-fixture <module.so> <package> <uid> <private|shared|disconnected|disabled|broker_private|broker_shared|broker_disabled> [write-path]"
     );
     let library = CString::new(args[1].as_str()).unwrap();
     let package = CString::new(args[2].as_str()).unwrap();
@@ -67,9 +67,19 @@ fn main() {
     let mode = args[4].as_str();
     assert!(matches!(
         mode,
-        "private" | "shared" | "disconnected" | "disabled"
+        "private"
+            | "shared"
+            | "disconnected"
+            | "disabled"
+            | "broker_private"
+            | "broker_shared"
+            | "broker_disabled"
     ));
-    let private = matches!(mode, "private" | "disconnected");
+    let private = matches!(
+        mode,
+        "private" | "disconnected" | "broker_private" | "broker_disabled"
+    );
+    let broker_mode = matches!(mode, "broker_private" | "broker_shared" | "broker_disabled");
     let delay_ms = std::env::var("SRX_ZN_FIXTURE_DELAY_MS")
         .ok()
         .map_or(0, |value| value.parse::<u32>().unwrap());
@@ -104,11 +114,60 @@ fn main() {
         connect_companion: Some(connect),
         get_runtime: Some(runtime),
     };
+    // Model an old runtime: root can connect during module load, but the
+    // specialized child cannot connect directly afterwards. Keep the mock
+    // companion alive so its broker thread can serve the child.
+    let mut broker_server = None;
+    if broker_mode {
+        let mut bootstrap = [-1; 2];
+        let mut shutdown = [-1; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    bootstrap.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { libc::pipe2(shutdown.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        CLIENT_FD.store(bootstrap[0], Ordering::Release);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                libc::close(bootstrap[0]);
+                libc::close(shutdown[1]);
+                companion.on_module_connected.unwrap()(bootstrap[1]);
+                let mut byte = 0u8;
+                libc::read(shutdown[0], (&raw mut byte).cast(), 1);
+                libc::_exit(0);
+            }
+        }
+        unsafe {
+            libc::close(bootstrap[1]);
+            libc::close(shutdown[0]);
+        }
+        broker_server = Some((pid, bootstrap[0], shutdown[1]));
+    }
     unsafe { entry.on_module_loaded.unwrap()(SELF_HANDLE, &raw const api) };
+    if let Some((_, control, _)) = broker_server {
+        unsafe { libc::close(control) };
+    }
     let callback = CALLBACK.load(Ordering::Acquire);
     assert!(!callback.is_null(), "Hyos callback registration");
     const DISABLED: &str = "/data/adb/modules/storage.redirect.x/.runtime_disabled";
-    if mode == "disabled" {
+    if matches!(mode, "disabled" | "broker_disabled") {
+        assert!(
+            !std::path::Path::new(DISABLED).exists(),
+            "runtime disable marker already exists"
+        );
         std::fs::write(DISABLED, b"fixture").unwrap();
     }
     let mut pair = [-1; 2];
@@ -124,7 +183,11 @@ fn main() {
         0
     );
     CLIENT_FD.store(
-        if mode == "disconnected" { -1 } else { pair[0] },
+        if mode == "disconnected" || broker_mode {
+            -1
+        } else {
+            pair[0]
+        },
         Ordering::Release,
     );
     let server = unsafe { libc::fork() };
@@ -212,8 +275,12 @@ fn main() {
     }
     let child_status = wait(child);
     let server_status = wait(server);
-    if mode == "disabled" {
+    if matches!(mode, "disabled" | "broker_disabled") {
         std::fs::remove_file(DISABLED).unwrap();
+    }
+    if let Some((pid, _, shutdown)) = broker_server {
+        unsafe { libc::close(shutdown) };
+        assert_eq!(wait(pid), 0);
     }
     println!("ZN_FIXTURE_RESULT child={child_status} companion={server_status}");
     std::process::exit(child_status.max(server_status));

@@ -1,13 +1,16 @@
 use std::ffi::{CStr, c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 mod abi;
+pub(crate) mod hyos_broker;
 use abi::*;
 
 /// ZN API 表由加载器保持到进程退出；handle 供子进程连接本模块的 companion。
 static ZN_API: AtomicPtr<ZygiskNextAPI> = AtomicPtr::new(std::ptr::null_mut());
 static SELF_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static HYOS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static HYOS_BROKER: AtomicI32 = AtomicI32::new(-1);
 
 unsafe extern "C" fn on_module_loaded(handle: *mut c_void, api: *const ZygiskNextAPI) {
     if api.is_null() {
@@ -25,7 +28,17 @@ unsafe extern "C" fn on_module_loaded(handle: *mut c_void, api: *const ZygiskNex
     // SAFETY: 非空 API 表由 ZN 保持到进程退出。
     let api_ref = unsafe { &*api };
     log::info!("zygisk next api loaded");
-    let _ = register_hyos_runtime(api_ref);
+    if register_hyos_runtime(api_ref) {
+        // 在 spawner 尚未降权时建立中转；旧版 NyaZygisk 无法从应用域连接其 companion。
+        if let Some(connect) = api_ref.connect_companion {
+            if let Some(broker) = hyos_broker::prepare(connect, handle) {
+                HYOS_BROKER.store(broker.into_raw_fd(), Ordering::Release);
+                log::info!("hyos companion broker ready");
+            } else {
+                log::warn!("hyos companion broker unavailable; using runtime connection");
+            }
+        }
+    }
 }
 
 /// 查询当前进程是否返回了 Hyos runtime；只有 `getRuntime` 存在且类型/版本
@@ -91,6 +104,11 @@ unsafe extern "C" fn on_hyos_app_specialized(args: *const ZnHyosAppSpecializeArg
     };
     // SAFETY: handle 由加载器传入并在注册回调前保存，connect 来自有效 API 表。
     let fd = unsafe { connect(SELF_HANDLE.load(Ordering::Relaxed)) };
+    let fd = if fd < 0 {
+        hyos_broker::connect(HYOS_BROKER.load(Ordering::Acquire)).unwrap_or(-1)
+    } else {
+        fd
+    };
     if fd < 0 || !crate::lifecycle::specialize_hyos(fd, &payload) {
         // 不能把传输失败或未建立的视图当作直通许可，也不能在 fork 子进程走日志锁。
         let message = b"SRX: Hyos storage view setup failed\n";

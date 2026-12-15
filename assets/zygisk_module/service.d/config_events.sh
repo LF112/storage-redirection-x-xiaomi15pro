@@ -871,12 +871,11 @@ EOF
 process_package_event_log_delta() {
   ensure_log_file "$PACKAGE_EVENT_LOG_FILE"
   size=$(get_file_size "$PACKAGE_EVENT_LOG_FILE")
-  offset=$(cat "$PACKAGE_EVENT_OFFSET_FILE" 2>/dev/null)
+  offset=$(cat "$PACKAGE_EVENT_OFFSET_FILE" 2>/dev/null || true)
   offset=${offset:-}
   if ! echo "$offset" | grep -Eq '^[0-9][0-9]*$'; then
-    echo "$size" > "$PACKAGE_EVENT_OFFSET_FILE"
-    chmod 644 "$PACKAGE_EVENT_OFFSET_FILE" 2>/dev/null
-    return 0
+    # 日志和 offset 同在本次开机的 tmpfs；首次读取必须消费开机期间已有的事件。
+    offset=0
   fi
   if [ "$offset" -gt "$size" ]; then
     offset=0
@@ -1166,8 +1165,8 @@ package_event_slow_path() {
 # 兜底轮询。兜底轮询的成本是每次 `cmd package list` 一次 binder 往返（system_server
 # 侧要枚举全部包），2 秒一次的代价远高于「新装应用晚几秒被自动开启」，因此
 # 未就绪时取 10 秒：仍保证开机/装应用后一个节拍内自动开启。
-# 同时记录绝对截止时刻（uptime）：LOGS_DIR 里 running/media/debug 等诊断日志的
-# 写入也会唤醒监听，若每次唤醒都把 read 超时重新计满，持续的诊断采样会让自愈
+# 同时记录绝对截止时刻（uptime）：监听目录中的其他文件事件也可能唤醒监听，
+# 若每次唤醒都把 read 超时重新计满，持续的无关事件会让自愈
 # 周期永远不到。截止时刻只在真正超时后重新评估，不被无关事件重置。
 compute_package_event_wait_budget() {
   if is_package_event_receiver_ready; then
@@ -1202,7 +1201,7 @@ start_package_event_collector() {
     # 死亡」「uid 映射清单长期无人刷新」这类没有事件可依赖的退化，不需要更高频率：
     # 安装/卸载本身走包事件日志，配置改动走 inotifyd，正常路径一次都不依赖它。
     #
-    # FIFO 不放在 LOGS_DIR 内，否则目录监听会被自身创建/删除事件反复唤醒；只在启动
+    # FIFO 不放在包事件日志目录内，否则目录监听会被自身创建/删除事件反复唤醒；只在启动
     # 时建一次，也让这类自激事件从「每 5 秒一轮」变成「整个生命周期一次」。
     notification_fifo="$MODDIR/.package_event_notify.$$"
     rm -f "$notification_fifo"
@@ -1229,8 +1228,12 @@ start_package_event_collector() {
 
     while true; do
       # w=写入关闭 c=内容修改 m=新建 d=删除 n=移入
-      inotifyd - "$LOGS_DIR":wcmdn >&3 2>/dev/null &
+      # 日志位于 system_server 可访问的独立运行目录，而非模块日志目录。
+      inotifyd - "${PACKAGE_EVENT_LOG_FILE%/*}":wcmdn >&3 2>/dev/null &
       watcher_pid="$!"
+
+      # 初始化基线可能耗时；补读监听启动之前已写入的包事件。
+      process_package_event_log_delta
 
       # 等待预算与绝对截止时刻：见 compute_package_event_wait_budget。
       compute_package_event_wait_budget
@@ -1255,8 +1258,8 @@ start_package_event_collector() {
         if IFS= read -t "$event_wait_seconds" -r event_line <&3; then
           case "$event_line" in
             *"package_events.log"*|*".package_event_receiver_ready"*) ;;
-            # 目录里还有 running/media/debug 等诊断日志：它们的事件不触发业务处理，
-            # 否则诊断采样会把收集器重新变成热循环。截止时刻已到时仍执行慢路径，
+            # 同目录其他文件的事件不触发业务处理，否则会造成无意义的热循环。
+            # 截止时刻已到时仍执行慢路径，
             # 避免持续高频无关事件让 read 永远不等到超时返回。
             *)
               if [ "$event_wait_deadline" -gt 0 ]; then

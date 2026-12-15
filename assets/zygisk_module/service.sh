@@ -3,8 +3,9 @@
 MODDIR=${0%/*}
 
 LOGS_DIR="$MODDIR/logs"
+SYSTEM_BRIDGE_DIR=/dev/srx-storage-redirect
 FILE_MONITOR_LOG_FILE="$LOGS_DIR/file_monitor.log"
-PACKAGE_EVENT_LOG_FILE="$LOGS_DIR/package_events.log"
+PACKAGE_EVENT_LOG_FILE="$SYSTEM_BRIDGE_DIR/logs/package_events.log"
 RECENT_SOURCE_HINT_FILE="$LOGS_DIR/.recent_source_hint"
 RECENT_PATH_CALLER_HINT_FILE="$LOGS_DIR/.recent_path_caller_hint"
 MAX_PACKAGE_EVENT_LOG_BYTES=524288
@@ -13,8 +14,8 @@ MONITOR_COLLECTOR_PID_FILE="$LOGS_DIR/.monitor_collector.pid"
 CONFIG_EVENT_COLLECTOR_PID_FILE="$LOGS_DIR/.config_event_collector.pid"
 PACKAGE_EVENT_COLLECTOR_PID_FILE="$LOGS_DIR/.package_event_collector.pid"
 CONFIG_STATE_FILE="$LOGS_DIR/.config_apps_state"
-PACKAGE_EVENT_OFFSET_FILE="$LOGS_DIR/.package_events.offset"
-PACKAGE_EVENT_RECEIVER_READY_FILE="$LOGS_DIR/.package_event_receiver_ready"
+PACKAGE_EVENT_OFFSET_FILE="$SYSTEM_BRIDGE_DIR/logs/.package_events.offset"
+PACKAGE_EVENT_RECEIVER_READY_FILE="$SYSTEM_BRIDGE_DIR/logs/.package_event_receiver_ready"
 UID_MAP_LAST_REFRESH_FILE="$LOGS_DIR/.uid_map_last_refresh"
 CONFIG_DIR="$MODDIR/config"
 AUTO_NEW_APPS_BASELINE_FILE="$CONFIG_DIR/auto_new_apps_baseline"

@@ -1,4 +1,7 @@
 pub const MODULE_DIR: &str = "/data/adb/modules/storage.redirect.x";
+/// system_server 无法在所有 Zygisk 实现中保留模块目录 FD；共享端点放在开机重建的 tmpfs。
+pub const SYSTEM_BRIDGE_DIR: &str = "/dev/srx-storage-redirect";
+pub const SYSTEM_PACKAGE_QUERY_SOCKET: &str = "/dev/srx-storage-redirect/tmp/package_query/socket";
 /// daemon 二进制与 pid 文件：companion 在软重启后自拉起 daemon 时使用，
 /// 路径口径与 service.sh 的 start_srx_daemon 保持一致。
 pub const DAEMON_BIN_FILE: &str = "/data/adb/modules/storage.redirect.x/bin/srx_daemon";

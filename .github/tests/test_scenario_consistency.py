@@ -3083,7 +3083,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
             "start_package_event_collector() {",
             "\nstart_config_event_collector() {",
         )
-        self.assertIn('inotifyd - "$LOGS_DIR":wcmdn', collector)
+        self.assertIn('inotifyd - "${PACKAGE_EVENT_LOG_FILE%/*}":wcmdn', collector)
         self.assertIn("event_wait_deadline=$((deadline_now + event_wait_budget))", events)
         self.assertIn("event_wait_seconds=$((event_wait_deadline - deadline_now))", collector)
         self.assertIn('*)', collector)

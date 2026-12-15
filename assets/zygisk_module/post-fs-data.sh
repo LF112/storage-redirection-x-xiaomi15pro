@@ -3,10 +3,11 @@
 MODDIR=${0%/*}
 
 LOGS_DIR="$MODDIR/logs"
-PACKAGE_EVENT_LOG_FILE="$LOGS_DIR/package_events.log"
+SYSTEM_BRIDGE_DIR=/dev/srx-storage-redirect
+PACKAGE_EVENT_LOG_FILE="$SYSTEM_BRIDGE_DIR/logs/package_events.log"
 RECENT_SOURCE_HINT_FILE="$LOGS_DIR/.recent_source_hint"
 RECENT_PATH_CALLER_HINT_FILE="$LOGS_DIR/.recent_path_caller_hint"
-PACKAGE_EVENT_RECEIVER_READY_FILE="$LOGS_DIR/.package_event_receiver_ready"
+PACKAGE_EVENT_RECEIVER_READY_FILE="$SYSTEM_BRIDGE_DIR/logs/.package_event_receiver_ready"
 CONFIG_DIR="$MODDIR/config"
 BOOT_PENDING_FILE="$MODDIR/.boot_pending"
 BOOT_OK_FILE="$MODDIR/.boot_ok"
@@ -15,6 +16,28 @@ BOOT_FAIL_COUNT_FILE="$MODDIR/.boot_fail_count"
 BOOT_MODULE_VERSION_FILE="$MODDIR/.boot_module_version"
 LOGS_CTX="u:object_r:shell_data_file:s0"
 RUNTIME_DISABLE_FILE="$MODDIR/.runtime_disabled"
+
+# system_server 的 Zygisk 回调不能可靠地跨特化保留模块目录 FD。
+# 使用每次开机重建、仅 system/root 可访问的 tmpfs 目录承载查询套接字和事件。
+prepare_system_bridge() {
+  for bridge_dir in "$SYSTEM_BRIDGE_DIR" "$SYSTEM_BRIDGE_DIR/logs" \
+    "$SYSTEM_BRIDGE_DIR/tmp" "$SYSTEM_BRIDGE_DIR/tmp/package_query"; do
+    [ ! -L "$bridge_dir" ] || return 1
+    if [ ! -d "$bridge_dir" ]; then
+      mkdir "$bridge_dir" || return 1
+    fi
+    chown 1000:1000 "$bridge_dir" || return 1
+    chmod 700 "$bridge_dir" || return 1
+    chcon u:object_r:shell_data_file:s0 "$bridge_dir" || return 1
+  done
+  [ ! -L "$PACKAGE_EVENT_LOG_FILE" ] && [ ! -L "$PACKAGE_EVENT_RECEIVER_READY_FILE" ]
+}
+
+if ! prepare_system_bridge; then
+  log -p e -t SRX 'system bridge preparation failed; disabling module'
+  touch "$MODDIR/disable"
+  exit 1
+fi
 
 mkdir -p "$LOGS_DIR"
 chmod 755 "$LOGS_DIR"
@@ -131,12 +154,6 @@ if command -v chcon >/dev/null 2>&1; then
   chcon -R "$LOGS_CTX" "$LOGS_DIR" 2>/dev/null
   chcon -R u:object_r:shell_data_file:s0 "$CONFIG_DIR" 2>/dev/null
 fi
-
-# system_server 经保留的模块目录 FD 创建查询端点；目录仅向 system_server 与 root 开放。
-mkdir -p "$MODDIR/tmp/package_query"
-chown 1000:1000 "$MODDIR/tmp/package_query"
-chmod 700 "$MODDIR/tmp/package_query"
-chcon u:object_r:shell_data_file:s0 "$MODDIR/tmp/package_query" 2>/dev/null
 
 # 路径映射字段重命名迁移：current_path/target_path → request_path/final_path
 MAPPING_MIGRATION_MARKER="$MODDIR/.mapping_fields_v1"

@@ -3,7 +3,7 @@ use std::io;
 use std::time::Duration;
 
 /// `system_server` 包查询服务的 Unix-domain socket 路径。
-pub const SOCKET_PATH: &str = "/data/adb/modules/storage.redirect.x/tmp/package_query/socket";
+pub const SOCKET_PATH: &str = crate::platform::module_paths::SYSTEM_PACKAGE_QUERY_SOCKET;
 /// 热路径查询的绝对期限上限。
 ///
 /// 身份反查（`uid_for_package` / `packages_for_uid` / `shared_user_id_for_uid`）与

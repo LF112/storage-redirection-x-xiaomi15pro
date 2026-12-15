@@ -15,6 +15,7 @@ use crate::logging::Logger;
 use crate::platform::module_paths;
 use crate::zygisk::{abi, jni};
 
+pub(crate) use companion::run_brokered_hyos_request;
 pub(crate) use companion::{run_companion_pipeline, write_status as write_companion_status};
 pub(crate) use hyos_request::specialize as specialize_hyos;
 
@@ -97,58 +98,18 @@ impl RuntimeFlow {
     }
 
     pub fn pre_server_specialize(&mut self) {
-        // system_server 在 specialize 后可能无法再直接获取模块 fd。
-        // 跨 specialize 保留该 fd，使接收器路径可通过 /proc/self/fd
-        // 读取配置并写入包事件。
-        self.open_server_module_dir_fd();
+        // Zygisk 的 exemptFd 只对应用特化有效，system_server 不能依赖该 FD。
     }
 
     pub fn post_server_specialize(&mut self, _args: *const abi::ServerSpecializeArgs) {
         Logger::init(Some("system_server"));
-        let module_dir = self.server_module_dir_path();
-        if java_hook::install_package_services(self.env, &module_dir) {
+        if java_hook::install_package_services(self.env, module_paths::SYSTEM_BRIDGE_DIR) {
             log::info!("package services installed");
         } else {
             log::warn!("package services install failed");
-            self.close_server_module_dir_fd();
         }
         if let Some(api) = self.api.as_ref() {
             api.set_option(abi::ZygiskOption::DlcloseModuleLibrary);
-        }
-    }
-
-    fn server_module_dir_path(&mut self) -> String {
-        self.open_server_module_dir_fd();
-
-        if self.module_dir_fd >= 0 {
-            format!("/proc/self/fd/{}", self.module_dir_fd)
-        } else {
-            module_paths::MODULE_DIR.to_string()
-        }
-    }
-
-    fn open_server_module_dir_fd(&mut self) {
-        if self.module_dir_fd >= 0 {
-            return;
-        }
-        let Some(api) = self.api.as_ref() else {
-            return;
-        };
-        let fd = api.get_module_dir();
-        if fd >= 0 {
-            let _ = api.exempt_fd(fd);
-            self.module_dir_fd = fd;
-        }
-    }
-
-    fn close_server_module_dir_fd(&mut self) {
-        if self.module_dir_fd < 0 {
-            return;
-        }
-        let fd = self.module_dir_fd;
-        self.module_dir_fd = -1;
-        unsafe {
-            libc::close(fd);
         }
     }
 }

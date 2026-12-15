@@ -139,6 +139,7 @@ dump_case_evidence() {
   echo "--- evidence end: $label ---" >&2
 }
 run_case passthrough 0 private "$app" '' ''
+run_case broker_passthrough 0 broker_private "$app" '' ''
 if [ -f "$module/config/system_writer_uids.list" ]; then
   cp "$module/config/system_writer_uids.list" "$scratch/uid-map"
   awk -F: -v app="$app" '$1 != app' "$scratch/uid-map" > "$scratch/uid-map-without-app"
@@ -151,9 +152,12 @@ else
 fi
 printf '{"users":{"0":{"enabled":true,"mapping_mode_only":true,"path_mappings":{"Download/%s":"Download/%s"}}}}\n' "$source_name" "$target_name" > "$config"
 run_case mapping 0 private "$app" "/storage/emulated/0/Download/$source_name/result.txt" "$target_dir/result.txt"
+run_case broker_mapping 0 broker_private "$app" "/storage/emulated/0/Download/$source_name/broker-result.txt" "$target_dir/broker-result.txt"
 if [ -e "$source_dir/result.txt" ]; then echo 'FAIL [zn_mapping_source] unexpected physical source' >&2; failed=$((failed + 1)); fi
 run_case shared_namespace 126 shared "$app" '' ''
+run_case broker_shared_namespace 126 broker_shared "$app" '' ''
 run_case unknown_package 126 private com.srx.fixture.not_installed '' ''
+run_case broker_unknown_package 126 broker_private com.srx.fixture.not_installed '' ''
 run_case disconnected 126 disconnected "$app" '' ''
 printf '%s\n' '{"users":{"0":{"enabled":true,"mapping_mode_only":true}}}' > "$config"
 run_case empty_mapping 0 private "$app" '' ''
@@ -212,5 +216,6 @@ if [ "$recorded" -eq 1 ]; then echo 'PASS [zn_monitor_record] privileged executo
 printf '%s\n' '{"file_monitor_enabled":false,"verbose_logging_enabled":true}' > "$module/config/global.json"
 printf '{"users":{"0":{"enabled":true,"mapping_mode_only":true,"path_mappings":{"Download/%s":"Download/%s"}}}}\n' "$source_name" "$target_name" > "$config"
 run_case runtime_disabled 0 disabled "$app" '' ''
+run_case broker_runtime_disabled 0 broker_disabled "$app" '' ''
 echo "ZN_FIXTURE_SUMMARY passed=$passed failed=$failed"
 test "$failed" -eq 0

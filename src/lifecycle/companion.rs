@@ -41,11 +41,36 @@ pub fn run_companion_pipeline(client_fd: c_int) {
             let ok = super::hyos::handle_request(client_fd, &caller);
             write_status(client_fd, i32::from(ok));
         }
+        b'B' => {
+            let ok = crate::zn_api::hyos_broker::accept_bootstrap(client_fd, &caller);
+            write_status(client_fd, i32::from(ok));
+        }
         other => {
             log::error!("unknown request type 0x{:02x}", other);
             write_status(client_fd, 0);
         }
     }
+}
+
+/// 中转只能处理 HyOS 请求，并要求消息凭据与提交描述符的进程一致。
+pub(crate) fn run_brokered_hyos_request(client_fd: c_int, sender: &libc::ucred) {
+    if !companion_socket::configure(client_fd, 10) {
+        return;
+    }
+    let mut request_type = [0u8; 1];
+    let Ok((1, caller, None)) = companion_socket::receive(client_fd, &mut request_type) else {
+        return;
+    };
+    if request_type[0] != b'H'
+        || caller.pid != sender.pid
+        || caller.uid != sender.uid
+        || caller.gid != sender.gid
+    {
+        write_status(client_fd, 0);
+        return;
+    }
+    let ok = super::hyos::handle_request(client_fd, &caller);
+    write_status(client_fd, i32::from(ok));
 }
 
 /// 处理 fchown 请求：recvmsg 收 4 字节 uid 与 SCM_RIGHTS 携带的 fd，以 root

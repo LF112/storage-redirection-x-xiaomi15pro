@@ -10,6 +10,26 @@ SOURCE = Path(__file__).resolve().parents[2] / "assets/zygisk_module/service.d/c
 
 @unittest.skipUnless(shutil.which("bash"), "需要 Bash")
 class ConfigEventCollectorTest(unittest.TestCase):
+    def test_new_boot_consumes_events_without_a_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = r'''
+set -eu
+. "$1"
+LOGS_DIR=$2
+PACKAGE_EVENT_LOG_FILE=$2/events
+PACKAGE_EVENT_OFFSET_FILE=$2/offset
+MAX_PACKAGE_EVENT_LOG_BYTES=10000; LOG_ROTATE_BACKUPS=1
+ensure_log_file() { :; }; get_file_size() { wc -c < "$1" | awk '{print $1}'; }; rotate_log_file_if_needed() { :; }
+handle_package_event_line() { printf '%s\n' "$1" >> "$LOGS_DIR/calls"; }
+printf 'before-watcher\n' > "$PACKAGE_EVENT_LOG_FILE"
+process_package_event_log_delta
+printf 'after-watcher\n' >> "$PACKAGE_EVENT_LOG_FILE"
+process_package_event_log_delta
+process_package_event_log_delta
+'''
+            subprocess.run(["bash", "-c", script, "fixture", str(SOURCE), directory], check=True, timeout=10)
+            self.assertEqual((Path(directory)/"calls").read_text().splitlines(), ["before-watcher", "after-watcher"])
+
     def test_template_copy_failure_does_not_commit_default_profile(self):
         with tempfile.TemporaryDirectory() as directory:
             script = r'''
@@ -38,7 +58,7 @@ LOGS_DIR=$2
 PACKAGE_EVENT_LOG_FILE=$2/events
 PACKAGE_EVENT_OFFSET_FILE=$2/offset
 MAX_PACKAGE_EVENT_LOG_BYTES=10000; LOG_ROTATE_BACKUPS=1
-ensure_log_file() { :; }; get_file_size() { wc -c < "$1"; }; rotate_log_file_if_needed() { :; }
+ensure_log_file() { :; }; get_file_size() { wc -c < "$1" | awk '{print $1}'; }; rotate_log_file_if_needed() { :; }
 printf 'first\nsecond\n' > "$PACKAGE_EVENT_LOG_FILE"; echo 0 > "$PACKAGE_EVENT_OFFSET_FILE"
 handle_package_event_line() { printf '%s\n' "$1" >> "$LOGS_DIR/calls"; [ "$1" != second ] || [ -f "$LOGS_DIR/ready" ]; }
 if process_package_event_log_delta; then exit 1; fi

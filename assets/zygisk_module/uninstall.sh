@@ -107,6 +107,7 @@ safe_remove_known_path() {
   case "$target" in
     /data/local/tmp/storage.redirect.x_stats|\
     /data/local/tmp/storage.redirect.x|\
+    /dev/srx-storage-redirect|\
     /data/adb/storage.redirect.x)
       rm -rf "$target" 2>/dev/null
       ;;
@@ -118,6 +119,7 @@ safe_remove_known_path() {
 
 safe_remove_known_path /data/local/tmp/storage.redirect.x_stats
 safe_remove_known_path /data/local/tmp/storage.redirect.x
+safe_remove_known_path /dev/srx-storage-redirect
 # stats 持久目录在模块目录之外，模块管理器不会自动清理，需要显式删除。
 safe_remove_known_path /data/adb/storage.redirect.x
 
