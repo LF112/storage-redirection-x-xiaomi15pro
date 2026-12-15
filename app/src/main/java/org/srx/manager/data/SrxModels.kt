@@ -91,6 +91,8 @@ data class UserProfile(
     @SerialName("sandboxed_paths") val sandboxedPaths: List<String> = emptyList(),
     @SerialName("read_only_paths") val readOnlyPaths: List<String> = emptyList(),
     @SerialName("path_mappings") val pathMappings: Map<String, String> = emptyMap(),
+    @SerialName("blacklist_mode") val blacklistMode: Boolean = false,
+    @SerialName("blacklisted_paths") val blacklistedPaths: List<String> = emptyList(),
 )
 
 enum class ModuleStatus {

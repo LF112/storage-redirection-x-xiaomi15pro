@@ -197,6 +197,14 @@ internal fun TemplateEditorDialog(
                 onCheckedChange = { checked -> updateProfile { it.copy(enabled = checked) } },
             )
             CompactSwitchRow(
+                title = "黑名单模式",
+                icon = SrxIcons.Lock,
+                checked = profile.blacklistMode,
+                onCheckedChange = { checked -> updateProfile { it.copy(blacklistMode = checked) } },
+                showDivider = !profile.blacklistMode,
+            )
+            if (profile.blacklistMode) return@GlassCard
+            CompactSwitchRow(
                 title = "仅映射模式",
                 icon = SrxIcons.Tune,
                 checked = profile.mappingModeOnly,
@@ -217,6 +225,10 @@ internal fun TemplateEditorDialog(
                 showDivider = false,
             )
           }
+        }
+        if (profile.blacklistMode) {
+          item { BlacklistEditorCard(profile, userId, onListDirectories, ::updateProfile) }
+          return@LazyColumn
         }
         item {
           PathEditorCard(

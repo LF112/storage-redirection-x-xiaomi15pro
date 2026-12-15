@@ -32,6 +32,8 @@ import org.srx.manager.GlassCard
 import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
 import org.srx.manager.SrxTextField
+import org.srx.manager.data.SrxConfigNormalizer
+import org.srx.manager.data.UserProfile
 import org.srx.manager.ui.component.ConfirmDeleteDialog
 import org.srx.manager.ui.component.ShatterRow
 import org.srx.manager.ui.theme.LocalSrxColorScheme
@@ -70,6 +72,9 @@ private fun PathInputDialog(
       onDismiss = onDismiss,
   ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+      val invalidFolder =
+          !allowRuleSyntax &&
+              SrxConfigNormalizer.sanitizeEditablePath(value.text, false, allowWildcards).isBlank()
       SrxTextField(
           value = value,
           onValueChange = {
@@ -81,7 +86,7 @@ private fun PathInputDialog(
       )
       if (boundaryHint.isNotBlank()) {
         Text(
-            boundaryHint,
+            if (invalidFolder && value.text.isNotBlank()) "请填写有效的共享存储文件夹路径" else boundaryHint,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             fontSize = 12.sp,
             lineHeight = 17.sp,
@@ -95,6 +100,7 @@ private fun PathInputDialog(
         GlassTextButton(
             confirmText,
             { onConfirm(value.text) },
+            enabled = !invalidFolder,
             modifier = Modifier.weight(1f),
             primary = true,
         )
@@ -330,6 +336,37 @@ private fun privateToggle(
       }
     }
   }
+}
+
+@Composable
+internal fun BlacklistEditorCard(
+    profile: UserProfile,
+    userId: String,
+    onListDirectories: (String, String, (List<String>) -> Unit) -> Unit,
+    onProfileChange: ((UserProfile) -> UserProfile) -> Unit,
+) {
+  fun saveFolder(old: String, value: String) {
+    val path = SrxConfigNormalizer.sanitizeEditablePath(value, allowRuleSyntax = false)
+    if (path.isBlank()) return
+    onProfileChange {
+      it.copy(blacklistedPaths = (it.blacklistedPaths - old + path).distinct().sorted())
+    }
+  }
+  PathEditorCard(
+      title = "文件夹黑名单",
+      emptyHint = "添加文件夹后，应用将无法列出或打开该文件夹及其中的文件。",
+      values = profile.blacklistedPaths,
+      addLabel = "添加黑名单文件夹",
+      placeholder = "文件夹路径",
+      userId = userId,
+      onListDirectories = onListDirectories,
+      onAdd = { saveFolder("", it) },
+      onUpdate = ::saveFolder,
+      onRemove = { path ->
+        onProfileChange { it.copy(blacklistedPaths = it.blacklistedPaths - path) }
+      },
+      boundaryHint = "选择共享存储中的文件夹，或填写相对路径，例如 Pictures/Private。子文件夹会一起隐藏。",
+  )
 }
 
 @Composable

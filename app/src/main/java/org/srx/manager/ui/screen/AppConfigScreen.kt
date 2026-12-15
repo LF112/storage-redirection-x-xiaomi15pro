@@ -147,6 +147,16 @@ internal fun AppConfigScreen(
         }
         item {
           CompactSwitchRow(
+              title = "黑名单模式",
+              summary = "隐藏指定文件夹及全部内容，其他路径按系统权限访问。开启时暂停映射、隔离和只读规则。",
+              checked = profile.blacklistMode,
+              onCheckedChange = { checked -> onProfileChange { it.copy(blacklistMode = checked) } },
+              showDivider = !profile.blacklistMode,
+          )
+        }
+        if (profile.blacklistMode) return@SettingGroup
+        item {
+          CompactSwitchRow(
               title = "仅映射模式",
               summary = "仅应用显式路径映射；未命中映射时保持原路径",
               checked = profile.mappingModeOnly,
@@ -168,6 +178,10 @@ internal fun AppConfigScreen(
           )
         }
       }
+    }
+    if (profile.blacklistMode) {
+      item { BlacklistEditorCard(profile, app.userId, onListDirectories, onProfileChange) }
+      return@SrxProgressiveListPage
     }
     item {
       PathEditorCard(

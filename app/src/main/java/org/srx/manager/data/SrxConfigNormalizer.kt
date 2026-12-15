@@ -544,6 +544,7 @@ internal object SrxConfigNormalizer {
             ),
         readOnlyPaths = cleanedReadOnlyPaths,
         pathMappings = normalizePathMappings(profile.pathMappings),
+        blacklistedPaths = sortPathRules(profile.blacklistedPaths, allowRuleSyntax = false),
     )
   }
 
