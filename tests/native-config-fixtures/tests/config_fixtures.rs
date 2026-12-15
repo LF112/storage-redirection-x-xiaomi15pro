@@ -2,13 +2,6 @@ use native_config_fixtures::domain::{
     PathMapping, map_path_by_mappings, reverse_map_path_by_mappings,
 };
 use native_config_fixtures::normalize_app_config;
-use std::fs;
-use std::path::PathBuf;
-
-fn fixture(name: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    fs::read_to_string(root.join("docs/config-fixtures").join(name)).expect("fixture")
-}
 
 fn with_default_fields(mut value: serde_json::Value) -> serde_json::Value {
     if let Some(users) = value["users"].as_object_mut() {
@@ -27,21 +20,46 @@ fn with_default_fields(mut value: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
-fn normalized_app_fixture_matches_native_runtime_contract() {
-    let input = fixture("app-profile-normalization-output.json");
-    let expected: serde_json::Value = serde_json::from_str(&input).expect("expected fixture");
+fn blacklist_uses_only_literal_folders_for_the_selected_user() {
+    let input = serde_json::json!({"users": {
+        "0": {"blacklisted_paths": ["Download"], "read_only_paths": ["Music"]},
+        "10": {"blacklist_mode": true,
+            "blacklisted_paths": ["Pictures/Hidden/", "Pictures/Hidden", "", ".", "../bad", "!Music", "/sdcard/", "DCIM/*", "Music/?"],
+            "path_mappings": {"Download": "Pictures"}, "read_only_paths": ["Music"], "sandboxed_paths": ["DCIM"]}
+    }});
+    let profiles = &normalize_app_config("com.example", &input.to_string())["users"];
+    assert_eq!(profiles["0"]["blacklisted_paths"], serde_json::json!([]));
     assert_eq!(
-        normalize_app_config("com.example", &input),
+        profiles["0"]["read_only_paths"],
+        serde_json::json!(["Music"])
+    );
+    let active = &profiles["10"];
+    assert_eq!(active["mapping_mode_only"], true);
+    assert_eq!(
+        active["blacklisted_paths"],
+        serde_json::json!(["Pictures/Hidden"])
+    );
+    assert_eq!(active["read_only_paths"], serde_json::json!([]));
+    assert_eq!(active["sandboxed_paths"], serde_json::json!([]));
+    assert_eq!(active["path_mappings"], serde_json::json!({}));
+}
+
+#[test]
+fn normalized_app_fixture_matches_native_runtime_contract() {
+    let input = include_str!("../../../docs/config-fixtures/app-profile-normalization-output.json");
+    let expected: serde_json::Value = serde_json::from_str(input).expect("expected fixture");
+    assert_eq!(
+        normalize_app_config("com.example", input),
         with_default_fields(expected)
     );
 }
 
 #[test]
 fn full_app_fixture_matches_native_runtime_contract() {
-    let input = fixture("app-profile-full.json");
-    let expected: serde_json::Value = serde_json::from_str(&input).expect("expected fixture");
+    let input = include_str!("../../../docs/config-fixtures/app-profile-full.json");
+    let expected: serde_json::Value = serde_json::from_str(input).expect("expected fixture");
     assert_eq!(
-        normalize_app_config("com.example", &input),
+        normalize_app_config("com.example", input),
         with_default_fields(expected)
     );
 }

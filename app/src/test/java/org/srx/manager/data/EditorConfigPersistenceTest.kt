@@ -64,6 +64,40 @@ class EditorConfigPersistenceTest {
   }
 
   @Test
+  fun blacklistPreservesOtherModesAndUsers() = runBlocking {
+    val repo = repository()
+    File(temp.root, "module/config/apps/$pkg.json").writeText(original)
+    val initial = repo.readEditorConfig(row()).users.getValue("10")
+    assertFalse(initial.blacklistMode)
+    assertTrue(initial.blacklistedPaths.isEmpty())
+    val profile =
+        initial.copy(
+            blacklistMode = true,
+            blacklistedPaths =
+                listOf(
+                    "/sdcard/Pictures/Secret/",
+                    "Pictures/Secret",
+                    "../",
+                    "!Music",
+                    "*",
+                    "/storage/emulated/10/",
+                ),
+        )
+    repo.saveEditorProfile(pkg, "10", profile)
+    val saved = repo.readEditorConfig(row()).users
+    val active = saved.getValue("10")
+    assertTrue(active.blacklistMode)
+    assertEquals(listOf("Pictures/Secret"), active.blacklistedPaths)
+    assertEquals(initial.pathMappings, active.pathMappings)
+    assertFalse(saved.getValue("0").blacklistMode)
+    repo.saveEditorProfile(pkg, "10", active.copy(blacklistMode = false))
+    assertEquals(
+        initial.copy(blacklistedPaths = active.blacklistedPaths),
+        repo.readEditorConfig(row()).users.getValue("10"),
+    )
+  }
+
+  @Test
   fun onlyConfirmedAbsenceCreatesADefaultProfile() = runBlocking {
     val repo = repository()
     val apps = File(temp.root, "module/config/apps")

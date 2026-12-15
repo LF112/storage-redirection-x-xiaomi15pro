@@ -122,3 +122,7 @@ impl Drop for VisibilityMount {
         unsafe { libc::munmap(self.0.cast(), SIZE) };
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/native-unit/visibility_mount.rs"]
+mod tests;

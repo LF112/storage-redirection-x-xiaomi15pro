@@ -1,4 +1,4 @@
-"""验证单项查询补入路径列后仍保留调用方请求的列。"""
+"""验证单项和受限集合查询补入路径列后仍保留调用方请求的列。"""
 
 from pathlib import Path
 import shutil
@@ -23,10 +23,13 @@ import java.util.regex.Pattern;
 public class ProjectionTest {
     static boolean hasMediaVisibilityRules(int callerUid) { return callerUid == 10123; }
     static void check(String path, String[] columns, boolean shouldPatch, boolean nested) {
+        check(path, columns, shouldPatch, nested, 10124);
+    }
+    static void check(String path, String[] columns, boolean shouldPatch, boolean nested, int uid) {
         Object uri = new android.net.Uri(path);
         Object[] args = {uri, columns, null, null};
         Object[] raw = nested ? new Object[]{args} : new Object[]{new Object(), uri, columns, null, null};
-        ProjectionPatch patch = ProjectionPatch.apply(raw, args, 10124);
+        ProjectionPatch patch = ProjectionPatch.apply(raw, args, uid);
         assert (patch.visibleColumns != null) == shouldPatch : path + Arrays.toString(columns);
         assert (nested ? ((Object[]) raw[0])[1] : raw[2]) == args[1];
         if (shouldPatch) {
@@ -52,6 +55,10 @@ public class ProjectionTest {
                 check(base + collection, new String[]{"_size"}, false, nested);
                 check(base + collection, new String[]{"_id", "_size"}, true, nested);
                 check(base + collection, new String[]{"COUNT(_id)"}, false, nested);
+                check(base + collection, new String[]{"_display_name"}, true, nested, 10123);
+                check(base + collection + "/", new String[]{"bucket_display_name", "relative_path"}, true, nested, 10123);
+                check(base + collection, new String[]{"_data"}, false, nested, 10123);
+                check(base + collection, new String[]{"COUNT(*)"}, false, nested, 10123);
             }
             for (String other : new String[]{"audio/albums/42", "audio/genres/42", "images%2Fmedia/42", "file/abc"}) {
                 check(base + other, new String[]{"title"}, false, nested);
