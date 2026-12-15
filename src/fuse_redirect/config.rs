@@ -1183,6 +1183,10 @@ pub fn mount_host_fuse(
     loop {
         // 只有没有事件源时才需要探询线程状态。
         if _wake_epfd_guard.0 < 0 && background.guard.is_finished() {
+            log::warn!(
+                "fuse host session worker exited mp={} source=poll",
+                host_mount_point
+            );
             return finish_background_session(background, host_mount_point, false, Some(&identity));
         }
         let now_ms = crate::platform::paths::monotonic_ms();
@@ -1289,7 +1293,10 @@ pub fn mount_host_fuse(
                 }
                 if exit_fired {
                     drain_eventfd(exit_event_fd);
-                    log::info!("fuse host session loop exited mp={}", host_mount_point);
+                    log::warn!(
+                        "fuse host session worker exited mp={} source=eventfd",
+                        host_mount_point
+                    );
                     return finish_background_session(
                         background,
                         host_mount_point,

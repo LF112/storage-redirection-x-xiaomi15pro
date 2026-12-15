@@ -104,12 +104,12 @@ pub fn refresh_runtime_config() {
 /// 记录 `libfuse_jni.so` 尚未加载导致的跳过与重试。
 ///
 /// 该库由媒体提供者的 FUSE daemon 按需 dlopen，模块加载早于 FUSE daemon 启动时拿不到它属于
-/// 预期情况，重试上限内的每次调用都会走到这里。因此只有首次按 warn 记录，后续重试降到
-/// debug，重试预算耗尽时补一条 info，避免同一进程把成功路径的告警刷成噪声。
+/// 预期情况，重试上限内的每次调用都会走到这里。因此首次按 info 记录，后续重试降到
+/// debug；真实安装失败仍由安装分支告警。
 fn log_fuse_library_pending(prefix: &str) {
     let attempt = RETRY_COUNT.load(Ordering::Relaxed);
     if attempt == 0 {
-        log::warn!("{prefix}: {} not loaded", LIB_FUSE_JNI);
+        log::info!("{prefix}: {} not loaded yet", LIB_FUSE_JNI);
     } else if attempt.saturating_add(1) >= MAX_RETRY_COUNT {
         log::info!(
             "{prefix}: {} not loaded, retries exhausted count={}",
@@ -362,19 +362,24 @@ fn install_target_if_enabled() {
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .clone();
-        log::info!(
-            "fuse fix installed pkg={} hooks={} app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} process_wide_fallback={}",
-            package_name,
-            installed,
-            !is_app_accessible_path.is_null(),
-            !is_package_owned_path.is_null(),
-            !is_bpf_backing_path.is_null(),
-            !should_open_with_fuse.is_null(),
-            !reply_open_slot.is_null(),
-            !reply_create_slot.is_null(),
-            !passthrough_enable_slot.is_null(),
-            !passthrough_open_slot.is_null(),
-            native_probe.is_none()
+        crate::logging::write_log(
+            crate::logging::Level::Info,
+            crate::logging::STATUS_LOG_TAG,
+            &format!(
+                "fuse fix installed pkg={} pid={} hooks={} app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} process_wide_fallback={}",
+                package_name,
+                std::process::id(),
+                installed,
+                !is_app_accessible_path.is_null(),
+                !is_package_owned_path.is_null(),
+                !is_bpf_backing_path.is_null(),
+                !should_open_with_fuse.is_null(),
+                !reply_open_slot.is_null(),
+                !reply_create_slot.is_null(),
+                !passthrough_enable_slot.is_null(),
+                !passthrough_open_slot.is_null(),
+                native_probe.is_none()
+            ),
         );
     } else {
         INSTALL_ATTEMPTED.store(false, Ordering::Release);

@@ -186,6 +186,15 @@ impl SystemViewClone {
     /// 再用 `SCM_RIGHTS` 把克隆 fd 传回宿主。克隆出的是游离挂载（不属于任何命名空间），
     /// 跨进程传递后仍可 `move_mount` 附着到宿主命名空间。
     pub fn capture(user_id: i32) -> Option<Self> {
+        // 开机期间用户存储可能尚未挂载，或仍是 tmpfs 占位层。不要提前捕获它：
+        // MediaProvider 稍后就绪时，这个快照仍会指向旧层，必须重新取得当前系统视图。
+        if !apply::is_init_system_view_ready(user_id) {
+            log::debug!(
+                "system view clone waiting for MediaProvider user={}",
+                user_id
+            );
+            return None;
+        }
         let source = std::ffi::CString::new(format!("/mnt/user/{user_id}/emulated")).ok()?;
         let mut pair = [0 as libc::c_int; 2];
         // SAFETY: pair 是本栈帧内的两元素数组，socketpair 成功即写入两个有效 fd。
@@ -229,6 +238,8 @@ impl SystemViewClone {
             return None;
         }
         if child == 0 {
+            // SAFETY: 子进程只保留发送端；关闭另一端才能让失败时的宿主及时收到 EOF。
+            unsafe { libc::close(host_fd) };
             // 子进程：克隆并把 fd 送回宿主；无论成败都在这里结束，返回值由宿主从通道读到。
             clone_in_init_ns_and_send(child_fd, source.as_ptr());
             // SAFETY: 只关闭本进程内的 socket fd，随后立即 `_exit`（不运行析构）。
@@ -237,24 +248,36 @@ impl SystemViewClone {
                 libc::_exit(0);
             }
         }
+        // SAFETY: 父进程不使用发送端；不能让自身持有它而掩盖子进程退出。
+        unsafe { libc::close(child_fd) };
+        let child_start = platform::process_start_time_ticks(child);
         // `receive_fd` 是安全包装；这里只需在拿到结果后关闭本端 socket。
         let received = receive_fd(host_fd);
         // SAFETY: host_fd 由本函数创建且至此不再需要。
         unsafe { libc::close(host_fd) };
-        let mut status = 0 as libc::c_int;
-        // 抗 EINTR：父进程可能在等子进程期间被信号打断，未回收就会留下僵尸。
-        loop {
-            // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
-            let reaped = unsafe { libc::waitpid(child, &raw mut status, 0) };
-            if reaped == child || reaped < 0 {
-                break;
-            }
+        // 接收超时后不能再无界 waitpid；D 态子进程可能在克隆阶段一直卡住。
+        if matches!(
+            platform::child_wait::wait_child_exit(child, 200),
+            platform::child_wait::ChildExit::TimedOut
+        ) && child_start.is_some()
+            && platform::process_start_time_ticks(child) == child_start
+        {
+            // SAFETY: 子进程的启动时刻与本轮 fork 后记录的身份一致。
+            unsafe { libc::kill(child, libc::SIGKILL) };
+            let _ = platform::child_wait::wait_child_exit(child, 200);
         }
         let Some(fd) = received else {
-            log::warn!(
-                "system view clone failed user={} (child setns/clone unavailable)",
-                user_id
-            );
+            if apply::is_init_system_view_ready(user_id) {
+                log::warn!(
+                    "system view clone failed user={} (child setns/clone unavailable)",
+                    user_id
+                );
+            } else {
+                log::debug!(
+                    "system view clone waiting for MediaProvider user={}",
+                    user_id
+                );
+            }
             return None;
         };
         log::debug!("system view cloned from init ns user={} fd={}", user_id, fd);

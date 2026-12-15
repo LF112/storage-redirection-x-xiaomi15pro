@@ -47,12 +47,17 @@ const FLUSH_INTERVAL_MS: i32 = 2_000;
 /// 接收循环长期不返回、迟迟不执行 flush 与统计落盘。
 const MAX_DRAIN_PER_ROUND: usize = 512;
 const SOCKET_RECV_BUFFER_BYTES: libc::c_int = 512 * 1024;
-/// 单个发送方 uid 在一个限流窗口内允许的监控、统计和身份查询总数。
+/// 单个发送方 uid 在一个限流窗口内允许的监控与统计记录数。
 ///
 /// 被 hook 的应用与系统代写者都需要使用此通道，不能只允许 root；具体请求另按
 /// 内核凭据核验权限。抽象套接字没有文件权限门槛，限流避免单个 UID 的请求洪峰
 /// 占满接收处理或用几 MB 记录挤出 1 MiB 上限的监视轮转窗口。
 const MAX_RECORDS_PER_UID_WINDOW: u32 = 4096;
+/// 身份查询使用独立额度：丢失它会使 MediaProvider 无法识别写入发起方，不能让
+/// 监控记录高峰耗尽查询额度。仍按发送方 UID 限流并保留现有凭据核验。
+/// HyperOS 的 MediaProvider 启动扫描在 10 秒内可超过 16384 次查询；额度需覆盖
+/// 真实峰值，同时保留每 UID 上界，避免普通发送方无界占用 daemon。
+const MAX_IDENTITY_QUERIES_PER_UID_WINDOW: u32 = 131072;
 /// 限流窗口长度。窗口结束后计数清零。
 const RATE_LIMIT_WINDOW_MS: i64 = 10_000;
 /// 限流表最多跟踪的发送方数量，限制多 UID 请求高峰时的内存占用。
@@ -438,9 +443,10 @@ fn run(fd: i32, mut state: LogState) {
                 continue;
             };
             // 身份询问包：就地问一次 /proc 并回包给发送方。必须在 state.handle 之前
-            // 分流；查询同样按内核发送方限流，且答复前核验跨 UID 访问权限。
+            // 分流；查询按独立的内核发送方额度限流，答复前仍核验跨 UID 访问权限。
             if packet.starts_with(crate::daemon_identity_query::QUERY_PREFIX) {
-                if sender.is_some() && state.allow_from_sender(sender.map(|(uid, _)| uid)) {
+                if sender.is_some() && state.allow_identity_from_sender(sender.map(|(uid, _)| uid))
+                {
                     reply_identity_query(fd, packet, sender, sender_addr.as_ref());
                 }
                 // 查询本身不落盘，限流窗口切换产生的告警仍需按时刷新。
@@ -639,13 +645,61 @@ struct SenderQuota {
     dropped: u32,
 }
 
+#[derive(Clone, Copy)]
+enum QuotaChannel {
+    Records,
+    Identity,
+}
+
+#[derive(Default)]
+struct SenderQuotas {
+    records: HashMap<u32, SenderQuota>,
+    identity: HashMap<u32, SenderQuota>,
+}
+
+impl SenderQuotas {
+    /// 返回 (本条是否允许, 上一窗口丢弃数)。两个通道各自回收与计数。
+    fn admit(&mut self, uid: u32, channel: QuotaChannel, now_ms: i64) -> (bool, u32) {
+        let (quotas, limit) = match channel {
+            QuotaChannel::Records => (&mut self.records, MAX_RECORDS_PER_UID_WINDOW),
+            QuotaChannel::Identity => (&mut self.identity, MAX_IDENTITY_QUERIES_PER_UID_WINDOW),
+        };
+        if quotas.len() >= MAX_TRACKED_SENDERS && !quotas.contains_key(&uid) {
+            quotas.retain(|_, quota| {
+                now_ms.saturating_sub(quota.window_started_ms) < RATE_LIMIT_WINDOW_MS
+            });
+            if quotas.len() >= MAX_TRACKED_SENDERS {
+                return (false, 0);
+            }
+        }
+        let quota = quotas.entry(uid).or_insert(SenderQuota {
+            window_started_ms: now_ms,
+            count: 0,
+            dropped: 0,
+        });
+        let mut dropped = 0;
+        if now_ms.saturating_sub(quota.window_started_ms) >= RATE_LIMIT_WINDOW_MS {
+            dropped = quota.dropped;
+            quota.window_started_ms = now_ms;
+            quota.count = 0;
+            quota.dropped = 0;
+        }
+        if quota.count >= limit {
+            quota.dropped = quota.dropped.saturating_add(1);
+            return (false, dropped);
+        }
+        quota.count = quota.count.saturating_add(1);
+        (true, dropped)
+    }
+}
+
 struct LogState {
     running: RollingLog,
     monitor: RollingLog,
     runtime_activations: u64,
     stats_dirty: bool,
     last_flush: Instant,
-    sender_quotas: HashMap<u32, SenderQuota>,
+    sender_quotas: SenderQuotas,
 }
 
 impl LogState {
@@ -656,7 +710,7 @@ impl LogState {
             runtime_activations: read_runtime_activations(),
             stats_dirty: false,
             last_flush: Instant::now(),
-            sender_quotas: HashMap::new(),
+            sender_quotas: SenderQuotas::default(),
         })
     }
 
@@ -665,48 +719,31 @@ impl LogState {
     /// 凭据缺失（`None`）时不限流：内核在 `SO_PASSCRED` 下正常都会附带凭据，
     /// 缺失多为异常路径，限流会误伤模块自身记录。
     fn allow_from_sender(&mut self, sender_uid: Option<u32>) -> bool {
+        self.allow_sender(sender_uid, QuotaChannel::Records)
+    }
+
+    fn allow_identity_from_sender(&mut self, sender_uid: Option<u32>) -> bool {
+        self.allow_sender(sender_uid, QuotaChannel::Identity)
+    }
+
+    fn allow_sender(&mut self, sender_uid: Option<u32>, channel: QuotaChannel) -> bool {
         let Some(uid) = sender_uid else {
             return true;
         };
         let now_ms = crate::platform::paths::monotonic_ms();
-
-        // 表满时只回收过期项，不能通过新 UID 挤掉其它发送方尚有效的配额。
-        if self.sender_quotas.len() >= MAX_TRACKED_SENDERS && !self.sender_quotas.contains_key(&uid)
-        {
-            self.sender_quotas.retain(|_, quota| {
-                now_ms.saturating_sub(quota.window_started_ms) < RATE_LIMIT_WINDOW_MS
-            });
-            if self.sender_quotas.len() >= MAX_TRACKED_SENDERS {
-                return false;
-            }
+        let (allowed, dropped) = self.sender_quotas.admit(uid, channel, now_ms);
+        if dropped > 0 {
+            let kind = match channel {
+                QuotaChannel::Records => "记录",
+                QuotaChannel::Identity => "身份查询",
+            };
+            self.running.append(&format_running_line(
+                "W",
+                "LogDaemon",
+                &format!("发送方 uid={} 超出{}限流，已丢弃 {} 条", uid, kind, dropped),
+            ));
         }
-
-        let quota = self.sender_quotas.entry(uid).or_insert(SenderQuota {
-            window_started_ms: now_ms,
-            count: 0,
-            dropped: 0,
-        });
-
-        if now_ms.saturating_sub(quota.window_started_ms) >= RATE_LIMIT_WINDOW_MS {
-            let dropped = quota.dropped;
-            quota.window_started_ms = now_ms;
-            quota.count = 0;
-            quota.dropped = 0;
-            if dropped > 0 {
-                self.running.append(&format_running_line(
-                    "W",
-                    "LogDaemon",
-                    &format!("发送方 uid={} 超出记录限流，已丢弃 {} 条", uid, dropped),
-                ));
-            }
-        }
-
-        if quota.count >= MAX_RECORDS_PER_UID_WINDOW {
-            quota.dropped = quota.dropped.saturating_add(1);
-            return false;
-        }
-        quota.count = quota.count.saturating_add(1);
-        true
+        allowed
     }
 
     fn handle(&mut self, packet: &str, sender: Option<(u32, i32)>) {

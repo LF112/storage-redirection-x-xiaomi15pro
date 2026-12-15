@@ -1338,7 +1338,13 @@ fn handle_child_process(
             // 现场可判定的一条结论：这个应用的规则本该走 FUSE，但 FUSE 视图没建起来。
             // 附带设备节点、宿主与会话能力三段事实，便于把「设备不支持」「配置没规则」
             // 「策略没登记」与「接入失败」区分开——issue 里只要贴这一行就能定位方向。
-            log::warn!(
+            let level = if reason == HostSessionSkip::NoExplicitRules {
+                log::Level::Info
+            } else {
+                log::Level::Warn
+            };
+            log::log!(
+                level,
                 "daemon fuse view unavailable reason={} fallback=namespace_bind pid={} pkg={} planned_roots={} fuse_device={} capability={} host_session={}",
                 reason.as_str(),
                 request.pid,
@@ -1400,7 +1406,10 @@ fn handle_child_process(
         } else {
             Vec::new()
         };
-        let restored_own_private = planner.restore_own_private_system_view(&private_skip_roots);
+        let restored_own_private = planner.restore_own_private_system_view(
+            &private_skip_roots,
+            !request.is_mapping_mode_only && !request.is_monitor_only,
+        );
         log::info!(
             "own private system view restored count={} pkg={} pid={}",
             restored_own_private,
@@ -1709,6 +1718,8 @@ fn try_bind_to_fuse_host(
 /// 系统标记不可用时保持 unknown；只有确认宿主 inode 后的 open/read EIO 才触发降级。
 fn maybe_probe_passthrough(request: &MountRequest) {
     static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static NEXT_PROBE_MS: std::sync::atomic::AtomicI64 =
+        std::sync::atomic::AtomicI64::new(i64::MIN / 2);
     // 逃生口存在时不探测（用户已显式关闭，无降级意义）。
     if crate::config::is_fuse_passthrough_disabled() {
         return;
@@ -1724,6 +1735,10 @@ fn maybe_probe_passthrough(request: &MountRequest) {
         return;
     };
     if PROBING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if !reserve_passthrough_probe(&NEXT_PROBE_MS, monotonic_ms()) {
+        PROBING.store(false, Ordering::Relaxed);
         return;
     }
     let app_pid = request.pid;
@@ -1752,6 +1767,11 @@ fn maybe_probe_passthrough(request: &MountRequest) {
                         crate::fuse_terminate::terminate_fuse_process(host_pid, Some(host_start));
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // 宿主尚未暴露标记或当前 namespace 无策略均可返回 ENOENT；保持
+                    // unknown 并延后重试，不能把它当成 EIO 或每次应用启动都告警。
+                    log::debug!("passthrough probe marker not available path={probe_view}");
+                }
                 Err(error) => {
                     log::warn!("passthrough probe inconclusive path={probe_view} err={error}");
                 }
@@ -1761,6 +1781,25 @@ fn maybe_probe_passthrough(request: &MountRequest) {
     if let Err(error) = spawn_result {
         PROBING.store(false, Ordering::Relaxed);
         log::warn!("passthrough probe spawn failed err={}", error);
+    }
+}
+
+/// 未能判定的宿主探测最多每 30 秒一次；只有验证过的 EIO 才会关闭 passthrough。
+fn reserve_passthrough_probe(next_probe_ms: &std::sync::atomic::AtomicI64, now_ms: i64) -> bool {
+    let mut next = next_probe_ms.load(Ordering::Relaxed);
+    loop {
+        if now_ms < next {
+            return false;
+        }
+        match next_probe_ms.compare_exchange_weak(
+            next,
+            now_ms.saturating_add(30_000),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => next = actual,
+        }
     }
 }
 

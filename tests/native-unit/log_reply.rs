@@ -1,7 +1,32 @@
-use super::reply_identity_query;
+use super::{
+    MAX_IDENTITY_QUERIES_PER_UID_WINDOW, MAX_RECORDS_PER_UID_WINDOW, QuotaChannel,
+    RATE_LIMIT_WINDOW_MS, SenderQuotas, reply_identity_query,
+};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
+
+#[test]
+fn monitor_flood_does_not_starve_identity_queries() {
+    let mut quotas = SenderQuotas::default();
+    let uid = 10256;
+    for _ in 0..MAX_RECORDS_PER_UID_WINDOW {
+        assert!(quotas.admit(uid, QuotaChannel::Records, 1).0);
+    }
+    assert!(!quotas.admit(uid, QuotaChannel::Records, 1).0);
+    for _ in 0..MAX_IDENTITY_QUERIES_PER_UID_WINDOW {
+        assert!(quotas.admit(uid, QuotaChannel::Identity, 1).0);
+    }
+    assert!(!quotas.admit(uid, QuotaChannel::Identity, 1).0);
+    assert_eq!(
+        quotas.admit(uid, QuotaChannel::Records, 1 + RATE_LIMIT_WINDOW_MS),
+        (true, 1)
+    );
+    assert_eq!(
+        quotas.admit(uid, QuotaChannel::Identity, 1 + RATE_LIMIT_WINDOW_MS),
+        (true, 1)
+    );
+}
 
 #[test]
 fn full_identity_reply_queue_does_not_stall_the_logger() {

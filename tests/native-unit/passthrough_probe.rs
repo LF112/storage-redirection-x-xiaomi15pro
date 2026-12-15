@@ -1,7 +1,17 @@
-use super::{probe_verified_inode, read_passthrough_probe};
+use super::{probe_verified_inode, read_passthrough_probe, reserve_passthrough_probe};
 use std::fs;
 use std::io::{Error, Read};
 use std::os::unix::fs::{MetadataExt, symlink};
+use std::sync::atomic::AtomicI64;
+
+#[test]
+fn inconclusive_passthrough_probe_is_retried_without_a_startup_storm() {
+    let next = AtomicI64::new(i64::MIN / 2);
+    assert!(reserve_passthrough_probe(&next, 1_000));
+    assert!(!reserve_passthrough_probe(&next, 1_001));
+    assert!(!reserve_passthrough_probe(&next, 30_999));
+    assert!(reserve_passthrough_probe(&next, 31_000));
+}
 
 #[test]
 fn passthrough_probe_downgrades_only_on_verified_reopen_or_read_eio() {

@@ -1,4 +1,44 @@
-use super::{DEFERRED_REAP_CHILDREN, defer_child_reap, reap_deferred_children};
+use super::{
+    DEFERRED_REAP_CHILDREN, defer_child_reap, finish_barrier_child, reap_deferred_children,
+    wait_barrier_result,
+};
+
+#[test]
+fn barrier_reports_its_result_even_when_child_exit_is_auto_reaped() {
+    for success in [true, false] {
+        // 隔离 SIGCHLD 设置，避免影响并发运行的其它测试。
+        let supervisor = unsafe { libc::fork() };
+        assert!(supervisor >= 0);
+        if supervisor == 0 {
+            unsafe {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                let mut sockets = [-1; 2];
+                if libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sockets.as_mut_ptr()) != 0 {
+                    libc::_exit(2);
+                }
+                let child = libc::fork();
+                if child < 0 {
+                    libc::_exit(3);
+                }
+                if child == 0 {
+                    libc::close(sockets[0]);
+                    finish_barrier_child(sockets[1], success);
+                }
+                libc::close(sockets[1]);
+                let result = wait_barrier_result(child, sockets[0], 2_000);
+                libc::close(sockets[0]);
+                libc::_exit(i32::from(result != success));
+            }
+        }
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(supervisor, &raw mut status, 0) },
+            supervisor
+        );
+        assert!(libc::WIFEXITED(status));
+        assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+}
 
 #[test]
 fn timed_out_child_is_reaped_after_it_exits_without_touching_live_children() {

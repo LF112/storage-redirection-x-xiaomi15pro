@@ -61,12 +61,15 @@ fn host_is_alive(host: &FuseHost) -> bool {
         return false;
     }
     if process_is_zombie(host.child_pid) {
+        let status = reap_exited_host_child(host.child_pid)
+            .map(crate::fuse_session::decode_wait_status)
+            .unwrap_or_else(|| "unavailable".to_string());
         log::warn!(
-            "fuse host session exited on its own child={} source={}",
+            "fuse host session exited on its own child={} source={} status={}",
             host.child_pid,
-            host.mount_source
+            host.mount_source,
+            status
         );
-        reap_exited_host_child(host.child_pid);
         return false;
     }
     true
@@ -99,10 +102,10 @@ fn process_is_zombie(pid: i32) -> bool {
 }
 
 /// 回收已自行退出的宿主子进程，不留僵尸占位。
-fn reap_exited_host_child(pid: libc::pid_t) {
+fn reap_exited_host_child(pid: libc::pid_t) -> Option<libc::c_int> {
     let mut status: libc::c_int = 0;
     // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
-    unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
+    (unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) } == pid).then_some(status)
 }
 
 fn host_is_dead(host: &FuseHost) -> bool {

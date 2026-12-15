@@ -213,8 +213,8 @@ pub(crate) fn ensure_fuse_engine_read_patch() {
             };
             if should_log {
                 LAST_FAIL_LOG_MS[absent_index].store(now_ms, Ordering::Relaxed);
-                log::warn!(
-                    "fuse engine patch load failed lib={} (目标库尚未映射：新平台上它经 APK 内嵌通道映射、maps 不可见，10 分钟内降频重试)",
+                log::info!(
+                    "fuse engine patch pending lib={} (目标库尚未映射，将继续重试)",
                     lib
                 );
             }
@@ -233,6 +233,17 @@ pub(crate) fn ensure_fuse_engine_read_patch() {
                 lib,
                 read_slots,
                 read_chk_slots
+            );
+            crate::logging::write_log(
+                crate::logging::Level::Info,
+                crate::logging::STATUS_LOG_TAG,
+                &format!(
+                    "fuse read patch installed lib={} read={} read_chk={} pid={}",
+                    lib,
+                    read_slots,
+                    read_chk_slots,
+                    std::process::id()
+                ),
             );
         } else {
             // 运维诊断：库定位成功但 PLT 无可改槽位（A13/A14 实证的静默分支，

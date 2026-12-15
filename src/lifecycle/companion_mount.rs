@@ -264,11 +264,36 @@ fn mount_one_storage_view_barrier(
     let Ok(c_root) = CString::new(root) else {
         return false;
     };
+    // 某些 Zygisk companion 把 SIGCHLD 设为 SIG_IGN，子进程退出时会被内核自动
+    // 回收，waitpid 无法提供退出码。用独立 socket 返回操作结果，避免修改宿主进程
+    // 全局的信号处置，也避免把已成功完成的屏障误判为失败。
+    let mut result_sockets = [-1; 2];
+    // SAFETY: result_sockets 有两个可写槽，成功时各持有一个新 socket。
+    if unsafe {
+        socketpair(
+            AF_UNIX,
+            SOCK_DGRAM | O_CLOEXEC,
+            0,
+            result_sockets.as_mut_ptr(),
+        )
+    } != 0
+    {
+        log::warn!(
+            "storage view barrier socketpair failed errno={}",
+            last_errno()
+        );
+        return false;
+    }
     // 先在父进程走完私有日志通道初始化，避免子进程继承初始化中的 OnceLock。
     crate::logging::prepare_for_fork();
     // SAFETY: fork 系统调用；子进程只做 setns/mount/_exit，日志通道已完成初始化。
     let child = unsafe { libc::fork() };
     if child < 0 {
+        // SAFETY: 两个描述符均由上面的 socketpair 创建，当前父进程独占。
+        unsafe {
+            close(result_sockets[0]);
+            close(result_sockets[1]);
+        }
         log::warn!(
             "storage view barrier fork failed root={} pkg={} errno={}",
             root,
@@ -281,9 +306,10 @@ fn mount_one_storage_view_barrier(
         // SAFETY: c_ns/c_root 均为 NUL 结尾的合法路径，生命周期覆盖本次调用；
         // 子进程随后仅执行 setns/mount/_exit，不再触碰需要安全保证的数据结构。
         unsafe {
+            close(result_sockets[0]);
             let entered = set_mount_namespace(request.pid, Some(&c_ns));
             if !entered {
-                libc::_exit(1);
+                finish_barrier_child(result_sockets[1], false);
             }
             // 传播隔离必须与 `MountPlanner` 用同一份最小隔离：只私有化全部 shared 挂载
             // 与存储别名子树。旧的整树 `MS_REC|MS_PRIVATE /` 会把内核既有的 slave 关系
@@ -300,7 +326,7 @@ fn mount_one_storage_view_barrier(
                     request.package_name,
                     last_errno()
                 );
-                libc::_exit(1);
+                finish_barrier_child(result_sockets[1], false);
             }
             // 死宿主层清理：daemon 重启/宿主换代后，应用命名空间可能残留指向已消亡
             // 宿主进程的本模块 FUSE 层。死层盖在 scoped roots 的祖先路径上，路径解析
@@ -385,7 +411,7 @@ fn mount_one_storage_view_barrier(
             }
             if !install_barrier {
                 // fail-open 恢复模式：清理完成后立即结束，不压屏障。
-                libc::_exit(0);
+                finish_barrier_child(result_sockets[1], true);
             }
             let mounted = mount(
                 std::ptr::null(),
@@ -401,40 +427,86 @@ fn mount_one_storage_view_barrier(
                     request.package_name,
                     last_errno()
                 );
-                libc::_exit(1);
+                finish_barrier_child(result_sockets[1], false);
             }
-            libc::_exit(0);
+            finish_barrier_child(result_sockets[1], true);
         }
     }
-    // 屏障子进程正常在毫秒级完成；阻塞等待会把应用线程永久挂在一个卡死（D 态）的
-    // 子进程上。改为有界等待：超时后 SIGKILL 并记录，后续挂载会重新评估屏障；子进程
-    // 若处于 D 态无法被杀，也留下可检索的记录而不是让调用线程无限挂起。
-    use super::mount_timing::BARRIER_WAIT_TIMEOUT_MS;
+    // SAFETY: 父进程不再使用子端；接收端在等待后关闭。
+    unsafe { close(result_sockets[1]) };
+    let ok = wait_barrier_result(
+        child,
+        result_sockets[0],
+        super::mount_timing::BARRIER_WAIT_TIMEOUT_MS,
+    );
+    unsafe { close(result_sockets[0]) };
+    ok
+}
+
+/// 仅由屏障子进程调用；结果先于退出发送，不依赖 SIGCHLD 的处置方式。
+fn finish_barrier_child(sock: c_int, success: bool) -> ! {
+    let _ = send_mount_result(sock, i32::from(!success));
+    // SAFETY: sock 是子进程独占的结果端；fork 子进程不得运行父进程析构。
+    unsafe {
+        close(sock);
+        libc::_exit(i32::from(!success));
+    }
+}
+
+fn wait_barrier_result(child: i32, sock: c_int, timeout_ms: i64) -> bool {
     use crate::platform::child_wait::{self, ChildExit};
-    match child_wait::wait_child_exit(child, BARRIER_WAIT_TIMEOUT_MS) {
-        ChildExit::Exited(code) => code == 0,
-        ChildExit::Signaled(_) => false,
-        ChildExit::Failed(errno) => {
+    let start_ticks = platform::process_start_time_ticks(child);
+    let deadline = monotonic_ms().saturating_add(timeout_ms.max(0));
+    let mut pfd = libc::pollfd {
+        fd: sock,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = loop {
+        let remaining = deadline.saturating_sub(monotonic_ms());
+        // SAFETY: pfd 是本地有效的单个 pollfd，超时有上界。
+        let ret = unsafe {
+            libc::poll(
+                &raw mut pfd,
+                1,
+                remaining.min(i64::from(c_int::MAX)) as c_int,
+            )
+        };
+        if ret < 0 && last_errno() == libc::EINTR && monotonic_ms() < deadline {
+            continue;
+        }
+        break ret;
+    };
+    let mut result = -1;
+    let received = ready > 0
+        && (pfd.revents & libc::POLLIN) != 0
+        && recv_result(sock, &mut result) == std::mem::size_of::<i32>() as isize;
+    if !received {
+        // 只有进程身份仍与 fork 后相同时才终止，避免 PID 复用后误杀。
+        if start_ticks.is_some() && platform::process_start_time_ticks(child) == start_ticks {
+            // SAFETY: child 的启动时刻与本轮 fork 后记录的值一致。
+            let _ = unsafe { kill(child, SIGKILL) };
+        }
+        log::warn!(
+            "storage view barrier result unavailable child={} poll={} timeout_ms={}",
+            child,
+            ready,
+            timeout_ms
+        );
+    }
+    match child_wait::wait_child_exit(child, 0) {
+        ChildExit::TimedOut => defer_child_reap(child),
+        ChildExit::Failed(errno) if errno != libc::ECHILD => {
             log::warn!(
-                "storage view barrier wait failed child={} errno={} {}",
+                "storage view barrier reap failed child={} errno={} {}",
                 child,
                 errno,
                 errno_text(errno)
             );
-            false
         }
-        ChildExit::TimedOut => {
-            // SAFETY: child 是本次 fork 的子进程，SIGKILL 只作用于它。
-            let _ = unsafe { kill(child, SIGKILL) };
-            defer_child_reap(child);
-            log::warn!(
-                "storage view barrier wait timeout child={} timeout_ms={}",
-                child,
-                BARRIER_WAIT_TIMEOUT_MS
-            );
-            false
-        }
+        _ => {}
     }
+    received && result == 0
 }
 
 // ===== fail-closed 屏障的生命周期 =====
@@ -1181,12 +1253,14 @@ fn reap_child(child: i32, nonblocking: bool) {
                 log::info!("child reaped child={} status=sig={}", child, signal);
             }
             ChildExit::Failed(errno) => {
-                log::warn!(
-                    "waitpid failed child={} errno={} {}",
-                    child,
-                    errno,
-                    errno_text(errno)
-                );
+                if errno != libc::ECHILD {
+                    log::warn!(
+                        "waitpid failed child={} errno={} {}",
+                        child,
+                        errno,
+                        errno_text(errno)
+                    );
+                }
             }
             ChildExit::TimedOut => {
                 defer_child_reap(child);
@@ -1203,12 +1277,14 @@ fn reap_child(child: i32, nonblocking: bool) {
     let wait_ret = unsafe { waitpid(child, &raw mut status, 0) };
     if wait_ret < 0 {
         let errno = last_errno();
-        log::warn!(
-            "waitpid failed child={} errno={} {}",
-            child,
-            errno,
-            errno_text(errno)
-        );
+        if errno != libc::ECHILD {
+            log::warn!(
+                "waitpid failed child={} errno={} {}",
+                child,
+                errno,
+                errno_text(errno)
+            );
+        }
         return;
     }
     log::info!(
@@ -1524,7 +1600,13 @@ fn handle_child_process(
             // 与 daemon 侧同一行口径：规则本该走 FUSE，但视图没建起来。附带设备节点、
             // 会话与宿主三段事实，现场一眼区分「设备不支持 / 配置无规则 / 策略没登记 /
             // 接入失败」。
-            log::warn!(
+            let level = if reason == HostSessionSkip::NoExplicitRules {
+                log::Level::Info
+            } else {
+                log::Level::Warn
+            };
+            log::log!(
+                level,
                 "companion fuse view unavailable reason={} fallback=namespace_bind pid={} pkg={} planned_roots={} fuse_device={} capability={} host_session={}",
                 reason.as_str(),
                 request.pid,
@@ -1580,7 +1662,10 @@ fn handle_child_process(
         } else {
             Vec::new()
         };
-        let restored_own_private = mount_mgr.restore_own_private_system_view(&private_skip_roots);
+        let restored_own_private = mount_mgr.restore_own_private_system_view(
+            &private_skip_roots,
+            !request.is_mapping_mode_only && !request.is_monitor_only,
+        );
         log::info!(
             "own private system view restored count={} pkg={} pid={}",
             restored_own_private,

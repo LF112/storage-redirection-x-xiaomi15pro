@@ -312,7 +312,9 @@ fn find_embedded_elf(entry_suffix: &str) -> Option<EmbeddedElf> {
         static EMPTY_DIAG: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         if !EMPTY_DIAG.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            log::warn!("elf embedded lookup: no executable .apk mapping suffix={entry_suffix}");
+            log::debug!(
+                "elf embedded lookup: no executable .apk mapping yet suffix={entry_suffix}"
+            );
         }
     }
 

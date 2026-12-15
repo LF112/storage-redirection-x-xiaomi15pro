@@ -294,7 +294,12 @@ impl MountPlanner {
         // 同一构建时而生效时而丢失），由调用方在全部挂载动作结束后调用
         // [`Self::restore_own_private_system_view`] 幂等补挂（same_mount_identity
         // 判定已恢复时不再叠层）。
-        self.restore_own_private_directories(&storage_path, &data_media_root, scoped_fuse_roots);
+        self.restore_own_private_directories(
+            &storage_path,
+            &data_media_root,
+            scoped_fuse_roots,
+            true,
+        );
 
         let restored_allowed_paths = self.restore_allowed_real_paths(
             allowed_real_paths,
@@ -565,7 +570,7 @@ impl MountPlanner {
         ]
     }
 
-    /// 保证自有私有目录（`Android/{data,obb}/<pkg>`）的后端真实目录存在且可用。
+    /// 保证自有私有目录（`Android/{data,media,obb}/<pkg>`）的后端真实目录存在且可用。
     ///
     /// 原生语义下由 installd/vold 在安装时创建：属主应用、组随父目录 setgid、`02770`。
     /// `ensure_writable_mapped_directory` 已经是这套口径（私有后端路径 → gid 继承 +
@@ -586,6 +591,16 @@ impl MountPlanner {
             return false;
         }
         self.ensure_writable_mapped_directory(backend_source, self.app_uid)
+    }
+
+    /// 旧版可能已把自有 media 数据写入沙箱；不能用新挂载把这些文件遮住。
+    fn can_prepare_missing_media(&self, relative: &str) -> std::io::Result<bool> {
+        let target = self.resolve_user_path(&self.normalize_path(&self.redirect_target));
+        let backend = self.to_data_media_backend_path(&target);
+        if backend.is_empty() {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        sandbox_media_is_empty(&paths::join(&backend, relative))
     }
 
     // 把应用自己包名的 `Android/media/<pkg>` 恢复成系统存储视图（`data`/`obb` 保持
@@ -610,6 +625,7 @@ impl MountPlanner {
         storage_path: &str,
         data_media_root: &str,
         scoped_fuse_roots: &[String],
+        create_missing_media: bool,
     ) -> usize {
         // 恢复三类自有私有目录（`Android/{data,media,obb}/<pkg>`）。
         //
@@ -639,10 +655,17 @@ impl MountPlanner {
         // 分裂形态——因此宁可少恢复一类，也不拿污染源顶替。
         let anchor = self.create_transient_system_view_anchor();
         if anchor.is_none() {
-            log::warn!(
-                "own private system view anchor unavailable pkg={} (platform view fallback only)",
-                self.package_name
-            );
+            if is_init_system_view_ready(self.user_id) {
+                log::warn!(
+                    "own private system view anchor unavailable pkg={} (platform view fallback only)",
+                    self.package_name
+                );
+            } else {
+                log::debug!(
+                    "own private system view waiting for MediaProvider pkg={}",
+                    self.package_name
+                );
+            }
         }
         for relative in private_roots {
             let storage_target = paths::join(storage_path, &relative);
@@ -793,7 +816,8 @@ impl MountPlanner {
             let Some(anchor) = anchor.as_ref() else {
                 // 没有系统视图锚点时无法判断 media 目录是否真的不存在；MP 启动窗口
                 // 必须保留重试，不能把未知状态当成“应用从未创建 media 目录”。
-                let view_ready = fs::is_directory(storage_path);
+                let view_ready =
+                    fs::is_directory(storage_path) && is_init_system_view_ready(self.user_id);
                 crate::mount::own_private_pending::note_failure(
                     &self.package_name,
                     view_ready,
@@ -806,7 +830,54 @@ impl MountPlanner {
                 continue;
             };
             let media_view_source = paths::join(&anchor.user_view, &relative);
-            let backend_source_exists = fs::is_directory(&backend_source);
+            let mut backend_source_exists = fs::is_directory(&backend_source);
+            if !backend_source_exists && create_missing_media {
+                match self.can_prepare_missing_media(&relative) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // 保留旧沙箱里的数据可见；自动迁移可能与运行中的进程冲突。
+                        log::warn!(
+                            "own private media has existing sandbox data; keeping legacy view pkg={}",
+                            self.package_name
+                        );
+                        crate::mount::own_private_pending::note_success(
+                            &self.package_name,
+                            restore_kind,
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "own private media sandbox inspection failed pkg={} err={}",
+                            self.package_name,
+                            error
+                        );
+                        crate::mount::own_private_pending::note_failure(
+                            &self.package_name,
+                            true,
+                            restore_kind,
+                        );
+                        continue;
+                    }
+                }
+                // 全根沙盒会遮住系统视图：首次使用 media 时也必须先建真实目录并
+                // 绑定系统 FUSE，否则应用自行 mkdir 会落到沙盒镜像且不再触发恢复。
+                // 先创建后探测 FUSE，避免先查不存在的名字留下负 dentry 缓存。
+                if !self.ensure_own_private_backend(&backend_source) {
+                    let view_ready = fs::is_directory(storage_path);
+                    crate::mount::own_private_pending::note_failure(
+                        &self.package_name,
+                        view_ready,
+                        restore_kind,
+                    );
+                    log::warn!(
+                        "own private media backend preparation failed: {}",
+                        backend_source
+                    );
+                    continue;
+                }
+                backend_source_exists = true;
+            }
             let view_source_exists = fs::is_directory(&media_view_source);
             if !backend_source_exists && !view_source_exists {
                 log::debug!(
@@ -1244,7 +1315,11 @@ impl MountPlanner {
     /// 全程不触碰存储根。
     /// 参数 `scoped_fuse_roots` 是本轮规划的 scoped FUSE 根：`data`/`obb` 被其覆盖时
     /// 跳过恢复（自有私有路径由 srx FUSE 数据面按真实路径处理），media 无条件恢复。
-    pub fn restore_own_private_system_view(&mut self, scoped_fuse_roots: &[String]) -> usize {
+    pub fn restore_own_private_system_view(
+        &mut self,
+        scoped_fuse_roots: &[String],
+        create_missing_media: bool,
+    ) -> usize {
         // 系统 uid（<10000）没有 app-specific 外部存储语义，也不该去创建
         // `/data/media/<user>/Android/{data,media,obb}/<pkg>`；跳过可避免开机时整片
         // 系统服务刷出 `own private source mkdir failed`。
@@ -1253,7 +1328,12 @@ impl MountPlanner {
         }
         let storage_path = paths::storage_user_root_for_user(self.user_id);
         let data_media_root = paths::data_media_user_root_for_user(self.user_id);
-        self.restore_own_private_directories(&storage_path, &data_media_root, scoped_fuse_roots)
+        self.restore_own_private_directories(
+            &storage_path,
+            &data_media_root,
+            scoped_fuse_roots,
+            create_missing_media,
+        )
     }
 
     /// 建立一个**临时**的系统存储视图锚点，返回持有它的守卫。
@@ -1272,6 +1352,16 @@ impl MountPlanner {
     fn create_transient_system_view_anchor(&self) -> Option<SystemViewAnchor> {
         let anchor_root = paths::join(module_paths::SYSTEM_VIEW_TMP_DIR, &self.user_id.to_string());
         let user_view = paths::join(&anchor_root, &self.user_id.to_string());
+        let probe = format!("/proc/1/root/mnt/user/{}/emulated", self.user_id);
+        // HyperOS 可能先宣布开机完成、稍后才启动 MediaProvider。占位目录并非
+        // 可用的系统视图，此时保留重试，不附着空克隆或把启动时序当成失败。
+        if !is_init_system_view_ready(self.user_id) {
+            log::debug!(
+                "system view waiting for MediaProvider user={}",
+                self.user_id
+            );
+            return None;
+        }
         // 首选：附着"本模块挂载落地之前"捕获的系统视图克隆。它给出的是纯系统视图，
         // 不受别名视图影响；附着点仍是临时锚点，用完即摘，不留私有路径痕迹。
         if let Some(clone) = self.system_view_clone.borrow_mut().take() {
@@ -1281,6 +1371,7 @@ impl MountPlanner {
                 && clone.attach_at(&anchor_root)
                 && fs::is_directory(&user_view)
                 && is_media_provider_fuse_view(&user_view)
+                && anchor_generation_is_current(&anchor_root, &probe)
             {
                 log::debug!("system view anchor from clone root={}", anchor_root);
                 return Some(SystemViewAnchor {
@@ -1288,7 +1379,17 @@ impl MountPlanner {
                     user_view,
                 });
             }
-            log::warn!("system view clone attach unusable root={}", anchor_root);
+            if is_init_system_view_ready(self.user_id) {
+                log::info!(
+                    "system view clone unusable; recapturing root={}",
+                    anchor_root
+                );
+            } else {
+                log::debug!(
+                    "system view clone waiting for MediaProvider root={}",
+                    anchor_root
+                );
+            }
             detach_mount_if_present(&anchor_root);
         }
         // 回退：本函数会被 companion 与 daemon 各调用一次，而克隆随 `move_mount` 一次性
@@ -1303,7 +1404,6 @@ impl MountPlanner {
         // 场景 35 的映射目标（`Android/media/<pkg>/cache`）因此缺失。
         //
         // `/proc/1/root/...` 只用于**取数比较**（`stat` 跨 ns 可读），不作为挂载源。
-        let probe = format!("/proc/1/root/mnt/user/{}/emulated", self.user_id);
         if !fs::is_directory(&probe) {
             log::warn!("system view source unavailable: {}", probe);
             return None;
@@ -1339,7 +1439,14 @@ impl MountPlanner {
             return None;
         }
         if !fs::is_directory(&paths::join(&user_view, "Android")) {
-            log::warn!("system view anchor incomplete anchor={}", anchor_root);
+            if is_init_system_view_ready(self.user_id) {
+                log::warn!("system view anchor incomplete anchor={}", anchor_root);
+            } else {
+                log::debug!(
+                    "system view anchor waiting for MediaProvider anchor={}",
+                    anchor_root
+                );
+            }
             detach_mount_if_present(&anchor_root);
             return None;
         }
@@ -1348,6 +1455,14 @@ impl MountPlanner {
             // 当系统视图绑定会让应用把 DB 写到 tmpfs，MP 恢复后两侧再次分裂。
             log::warn!(
                 "system view anchor is not media provider fuse anchor={}",
+                anchor_root
+            );
+            detach_mount_if_present(&anchor_root);
+            return None;
+        }
+        if !anchor_generation_is_current(&anchor_root, &probe) {
+            log::warn!(
+                "system view anchor generation changed anchor={}",
                 anchor_root
             );
             detach_mount_if_present(&anchor_root);
@@ -2081,19 +2196,38 @@ fn is_sqlite_entry_name(name_lower: &str) -> bool {
 
 /// 锚点是否仍属于**当前这一代**系统视图 FUSE 连接。
 ///
-/// `same_mount_identity` 只比 dev+ino：锚点是 `source` 的 bind，两者本来就是同一个
-/// superblock 的根 dentry，所以 MediaProvider 重启、`vold` 重新拉起用户视图（minor
-/// 换代）之后这个判据依然成立——但锚点实际绑在上一代连接上，访问会 ENOTCONN 或
-/// 直接 ENOENT（真机 2026-11-03：`bind mount failed src=.../tmp/system_view/0/0/
-/// Android/media/<pkg> errno=2`，紧接着 `own private restore failed`，自有私有目录
-/// 退回直连层，随后主库被 WAL 回滚成 4096B）。
-///
-/// 这里用 mountinfo 里两个挂载点的 `major:minor` 判定代际：任一侧取不到记录就按
-/// 「不是当前代」处理，宁可重建锚点也不复用可能已失效的连接。
+/// 锚点与 `/proc/1/root` 分别属于当前与 init 命名空间，必须读取两份 mountinfo：
+/// 在当前 mountinfo 中查 magic link 的路径无法得到 init 命名空间里的挂载。
+/// 比较两侧的 `major:minor`；任一侧取不到记录就拒绝可能过期的克隆。
 fn anchor_generation_is_current(anchor_root: &str, source: &str) -> bool {
-    let mountinfo = read_mountinfo().unwrap_or_default();
-    let anchor_dev = mountinfo_device_for_target(&mountinfo, anchor_root);
-    let source_dev = mountinfo_device_for_target(&mountinfo, source);
+    let Some(mountinfo) = read_mountinfo() else {
+        return false;
+    };
+    let Ok(init_mountinfo) = std::fs::read_to_string("/proc/1/mountinfo") else {
+        return false;
+    };
+    anchor_generation_is_current_in(&mountinfo, &init_mountinfo, anchor_root, source)
+}
+
+fn anchor_generation_is_current_in(
+    mountinfo: &str,
+    init_mountinfo: &str,
+    anchor_root: &str,
+    source: &str,
+) -> bool {
+    let Some(init_source) = source.strip_prefix("/proc/1/root") else {
+        return false;
+    };
+    let anchor_dev = mountinfo_device_for_target(mountinfo, anchor_root);
+    let entries: Vec<_> = init_mountinfo
+        .lines()
+        .filter_map(crate::platform::mountinfo::parse_entry)
+        .collect();
+    let source_dev = crate::platform::mountinfo::visible_mount_at(
+        &entries,
+        &paths::normalize_syntax(init_source),
+    )
+    .map(|entry| entry.dev.to_owned());
     match (anchor_dev, source_dev) {
         (Some(anchor_dev), Some(source_dev)) => anchor_dev == source_dev,
         _ => false,
@@ -2110,7 +2244,24 @@ fn is_media_provider_fuse_view(path: &str) -> bool {
     let Some(content) = read_mountinfo() else {
         return false;
     };
-    let normalized = paths::normalize(path);
+    is_media_provider_fuse_view_in(&content, path)
+}
+
+/// 检查 init 命名空间里的系统视图，而不是依赖 sys.boot_completed 的时序。
+pub(super) fn is_init_system_view_ready(user_id: i32) -> bool {
+    let path = format!("/mnt/user/{user_id}/emulated/{user_id}/Android");
+    if !std::fs::read_to_string("/proc/1/mountinfo")
+        .is_ok_and(|content| is_media_provider_fuse_view_in(&content, &path))
+    {
+        return false;
+    }
+    fs::is_directory(&format!("/proc/1/root{path}"))
+}
+
+fn is_media_provider_fuse_view_in(content: &str, path: &str) -> bool {
+    // mountinfo 记录的是命名空间内的真实挂载点；这里只清理语法，不能把
+    // /mnt/user/... 别名改写成 /storage/emulated/... 后再匹配另一条挂载。
+    let normalized = paths::normalize_syntax(path);
     let mut entries = Vec::new();
     for line in content.lines() {
         let Some(entry) = crate::platform::mountinfo::parse_entry(line) else {
@@ -2122,6 +2273,23 @@ fn is_media_provider_fuse_view(path: &str) -> bool {
     // 路径所属的最近挂载判断，不能用 target 精确相等，否则 MP 就绪时也会误拒。
     crate::platform::mountinfo::visible_mount_at(&entries, &normalized)
         .is_some_and(|entry| entry.fs_type == "fuse" && entry.source == "/dev/fuse")
+}
+
+/// 不跟随末级符号链接；无法检查时交由调用方保留旧视图。
+fn sandbox_media_is_empty(path: &str) -> std::io::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    if !metadata.file_type().is_dir() {
+        return Ok(false);
+    }
+    match std::fs::read_dir(path)?.next() {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(error)) => Err(error),
+    }
 }
 
 /// 两个路径是否指向同一个挂载对象。///
@@ -2151,5 +2319,63 @@ impl Drop for SystemViewAnchor {
         // 引用，摘除不影响内容。
         detach_mount_if_present(&self.root);
         log::debug!("system view anchor detached root={}", self.root);
+    }
+}
+
+#[cfg(test)]
+mod system_view_readiness_tests {
+    use super::{
+        anchor_generation_is_current_in, is_media_provider_fuse_view_in, sandbox_media_is_empty,
+    };
+
+    #[test]
+    fn system_view_requires_the_visible_media_provider_fuse_mount() {
+        let placeholder = "1 0 0:1 / / rw - rootfs rootfs rw\n\
+                           2 1 0:2 / /mnt/user/0/emulated rw - tmpfs tmpfs rw\n";
+        let path = "/mnt/user/0/emulated/0/Android";
+        assert!(!is_media_provider_fuse_view_in(placeholder, path));
+        let ready =
+            format!("{placeholder}3 2 0:240 / /mnt/user/0/emulated rw - fuse /dev/fuse rw\n");
+        assert!(is_media_provider_fuse_view_in(&ready, path));
+        let covered = format!("{ready}4 3 0:3 / /mnt/user/0/emulated rw - tmpfs tmpfs rw\n");
+        assert!(!is_media_provider_fuse_view_in(&covered, path));
+    }
+
+    #[test]
+    fn anchor_generation_compares_the_init_namespace_not_the_proc_magic_link() {
+        let app = "1 0 0:1 / / rw - rootfs rootfs rw\n2 1 0:240 / /anchor rw - fuse /dev/fuse rw\n";
+        let init = "1 0 0:1 / / rw - rootfs rootfs rw\n3 1 0:240 / /mnt/user/0/emulated rw - fuse /dev/fuse rw\n";
+        let source = "/proc/1/root/mnt/user/0/emulated";
+        assert!(anchor_generation_is_current_in(
+            app, init, "/anchor", source
+        ));
+        assert!(!anchor_generation_is_current_in(
+            app,
+            &init.replace("0:240", "0:241"),
+            "/anchor",
+            source
+        ));
+        assert!(!anchor_generation_is_current_in(
+            app,
+            init,
+            "/anchor",
+            "/mnt/user/0/emulated"
+        ));
+    }
+
+    #[test]
+    fn existing_sandbox_media_is_never_treated_as_an_empty_directory() {
+        let root = std::env::temp_dir().join(format!("srx-media-guard-{}", std::process::id()));
+        let root_text = root.to_str().unwrap();
+        assert!(sandbox_media_is_empty(root_text).unwrap());
+        std::fs::create_dir(&root).unwrap();
+        assert!(sandbox_media_is_empty(root_text).unwrap());
+        std::fs::write(root.join("existing"), b"keep").unwrap();
+        assert!(!sandbox_media_is_empty(root_text).unwrap());
+        std::fs::remove_file(root.join("existing")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink("missing", &root).unwrap();
+        assert!(!sandbox_media_is_empty(root_text).unwrap());
+        std::fs::remove_file(root).unwrap();
     }
 }
