@@ -1,8 +1,11 @@
 use super::{
-    FuseRedirectFs,
+    FuseRedirectFs, OpenFile,
     config::FuseRedirectConfig,
+    inode::remap_inode_path,
     policy::{OperationKind, RedirectPolicy},
 };
+use fuser::FileHandle;
+use std::sync::Arc;
 
 fn cache_config() -> FuseRedirectConfig {
     FuseRedirectConfig {
@@ -71,6 +74,119 @@ fn blacklist_blocks_cached_inodes_and_descendants_only_for_this_policy() {
         fs.backend_for_ino(&before, ino, OperationKind::Read)
             .is_ok()
     );
+}
+
+#[test]
+fn moved_photo_uses_the_requesters_view_for_stat_and_timestamp_changes() {
+    let mut source = cache_config();
+    source.is_mapping_mode_only = true;
+    source.blacklisted_paths = vec!["/storage/emulated/0/Pictures/Hidden".into()];
+    let fs = FuseRedirectFs::new(source.clone()).unwrap();
+    fs.policy_table().register(source.clone()).unwrap();
+    let source = Arc::new(RedirectPolicy::new(source).unwrap());
+
+    let mut gallery = cache_config();
+    gallery.uid += 1;
+    gallery.package_name = "test.gallery".into();
+    gallery.is_monitor_only = true;
+    let root = std::env::temp_dir().join(format!("srx-move-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut gallery = RedirectPolicy::new(gallery).unwrap();
+    gallery.real_root = root.clone();
+    gallery.redirect_root = root.clone();
+    let gallery = Arc::new(gallery);
+    let old = "0/Pictures/Inbox/photo.jpg";
+    let new = "0/Pictures/Hidden/photo.jpg";
+    let ino = {
+        let mut state = fs.state.write().unwrap();
+        let ino = FuseRedirectFs::ino_for_path_locked(&mut state, old);
+        FuseRedirectFs::remember_policy_for_inode_locked(&mut state, ino, old, &source);
+        ino
+    };
+    fs.backend_for_ino(&source, ino, OperationKind::Read)
+        .unwrap();
+    let before = gallery
+        .backend_for_relative(old, OperationKind::Write)
+        .unwrap();
+    let after = gallery
+        .backend_for_relative(new, OperationKind::Write)
+        .unwrap();
+    assert!(before.path.starts_with(&root) && after.path.starts_with(&root));
+    std::fs::create_dir_all(before.path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(after.path.parent().unwrap()).unwrap();
+    std::fs::write(&before.path, b"photo").unwrap();
+    std::fs::rename(&before.path, &after.path).unwrap();
+    remap_inode_path(&mut fs.state.write().unwrap(), old, new);
+
+    let (target, handle) = fs.setattr_target(&gallery, ino, None).unwrap();
+    assert!(handle.is_none());
+    assert_eq!(target.path, after.path);
+    assert_eq!(
+        fs.attr_for_inode(&gallery, gallery.uid.cast_unsigned(), ino)
+            .unwrap()
+            .size,
+        5
+    );
+    assert_eq!(
+        fs.attr_for_inode(&source, source.uid.cast_unsigned(), ino)
+            .unwrap_err()
+            .code(),
+        libc::ENOENT
+    );
+    assert!(matches!(
+        fs.setattr_target(&source, ino, None),
+        Err(errno) if errno.code() == libc::ENOENT
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_inode_only_uses_the_opener_for_a_matching_handle() {
+    let mut opener = cache_config();
+    opener.is_mapping_mode_only = true;
+    opener.read_only_paths = vec!["/storage/emulated/0/Pictures/Album".into()];
+    let fs = FuseRedirectFs::new(opener.clone()).unwrap();
+    fs.policy_table().register(opener.clone()).unwrap();
+    let opener = RedirectPolicy::new(opener).unwrap();
+    let mut caller = cache_config();
+    caller.uid += 1;
+    caller.is_monitor_only = true;
+    let caller = Arc::new(RedirectPolicy::new(caller).unwrap());
+    let rel = "0/Pictures/Album/photo.jpg";
+    let ino = {
+        let mut state = fs.state.write().unwrap();
+        let ino = FuseRedirectFs::ino_for_path_locked(&mut state, rel);
+        FuseRedirectFs::remember_policy_for_inode_locked(&mut state, ino, rel, &caller);
+        state.files.insert(
+            1,
+            OpenFile {
+                ino,
+                opener_uid: opener.uid.cast_unsigned(),
+                backend: Arc::new(
+                    opener
+                        .backend_for_relative(rel, OperationKind::Read)
+                        .unwrap(),
+                ),
+                file: Arc::new(std::fs::File::open("/dev/null").unwrap()),
+                backing_key: None,
+            },
+        );
+        ino
+    };
+    let (path, file) = fs.setattr_target(&caller, ino, None).unwrap();
+    assert!(!path.is_read_only && file.is_none());
+    let (target, file) = fs
+        .setattr_target(&caller, ino, Some(FileHandle(1)))
+        .unwrap();
+    assert!(target.is_read_only && file.is_some());
+    assert!(matches!(
+        fs.setattr_target(&caller, ino, Some(FileHandle(2))),
+        Err(errno) if errno.code() == libc::EBADF
+    ));
+    // 系统媒体服务通过跨进程文件描述符读取时，内核可能省略句柄。
+    let hidden = fs.policy.for_request(19999, 0);
+    assert!(fs.attr_for_inode(&hidden, 1013, ino).is_ok());
+    assert!(fs.attr_for_inode(&hidden, 19999, ino).is_err());
 }
 
 #[test]
