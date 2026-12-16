@@ -11,6 +11,7 @@ import org.junit.Test
 
 class MediaCursorContractTest {
   private val type = Class.forName("org.srx.hook.Hooker\$FilteringCursor")
+  private val pageType = Class.forName("org.srx.hook.Hooker\$QueryPage")
 
   private class Source : MatrixCursor(arrayOf("_id", "relative_path", "bucket_id", "_data")) {
     fun signal() = onChange(false)
@@ -46,6 +47,7 @@ class MediaCursorContractTest {
                 arrayOf(null, "12345", null),
                 2,
                 arrayOf("_id", "relative_path", "bucket_id"),
+                pageType.getDeclaredField("ALL").apply { isAccessible = true }.get(null),
             ) as android.database.AbstractCursor
     view.use {
       assertTrue(it.moveToFirst())
@@ -83,6 +85,50 @@ class MediaCursorContractTest {
       it.unregisterContentObserver(observer)
       base.signal()
       assertEquals(1, events)
+    }
+    assertTrue(base.isClosed)
+  }
+
+  @Test
+  fun deferredPageWithoutPathColumnKeepsOnlySafeMetadata() {
+    val base = MatrixCursor(arrayOf("_id"))
+    base.addRow(arrayOf(1))
+    base.addRow(arrayOf(2))
+    base.extras =
+        Bundle().apply {
+          putInt(ContentResolver.EXTRA_TOTAL_COUNT, 2)
+          putStringArray(
+              ContentResolver.EXTRA_HONORED_ARGS,
+              arrayOf(
+                  ContentResolver.QUERY_ARG_SQL_SORT_ORDER,
+                  ContentResolver.QUERY_ARG_SQL_LIMIT,
+              ),
+          )
+        }
+    val query =
+        Bundle().apply {
+          putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+          putInt(ContentResolver.QUERY_ARG_OFFSET, 0)
+        }
+    val page =
+        pageType
+            .getDeclaredMethod("parse", Bundle::class.java)
+            .apply { isAccessible = true }
+            .invoke(null, query)
+    val wrap = type.declaredMethods.single { it.name == "wrap" }.apply { isAccessible = true }
+    val view = wrap.invoke(null, base, 10123, null, false, null, page) as Cursor
+    view.use {
+      assertEquals(0, it.count)
+      assertEquals(-1, it.extras.getInt(ContentResolver.EXTRA_TOTAL_COUNT))
+      assertEquals(2, base.extras.getInt(ContentResolver.EXTRA_TOTAL_COUNT))
+      assertArrayEquals(
+          arrayOf(
+              ContentResolver.QUERY_ARG_SQL_SORT_ORDER,
+              ContentResolver.QUERY_ARG_LIMIT,
+              ContentResolver.QUERY_ARG_OFFSET,
+          ),
+          it.extras.getStringArray(ContentResolver.EXTRA_HONORED_ARGS),
+      )
     }
     assertTrue(base.isClosed)
   }
