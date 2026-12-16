@@ -239,7 +239,7 @@ fn dir_candidate_cache_capacity_limits() -> (usize, usize, usize) {
 #[derive(Clone)]
 struct OpenFile {
     ino: INodeNo,
-    public_uid: Option<u32>,
+    opener_uid: u32,
     backend: Arc<BackendPath>,
     file: Arc<File>,
     backing_key: Option<(u64, u64)>,
@@ -249,8 +249,8 @@ impl OpenFile {
     fn attr(&self) -> Result<FileAttr, Errno> {
         let mut attr =
             file_attr_from_metadata(self.ino, self.file.metadata().map_err(errno_from_io)?);
-        if let Some(uid) = self.public_uid {
-            attr.uid = uid;
+        if self.backend.is_shared_public_backend {
+            attr.uid = self.opener_uid;
             attr.gid = MEDIA_RW_GID;
         }
         Ok(attr)
@@ -616,31 +616,66 @@ impl FuseRedirectFs {
         policy
     }
 
-    /// fstat 已打开 fd（GETATTR 带 fh）的属主策略回退：fd 可经 binder 跨进程复制
-    /// （如 QQ 录制结束后把视频 fd 交给 MediaProvider 做原始格式协商，MP 进程对
-    /// 该 fd fstat 时 FUSE GETATTR 以 MP 的 uid 到达 daemon）。fd 的文件身份在
-    /// open 时刻已固定，不能按请求者 uid 重新路由 rel 路径——非属主解析必然
-    /// ENOENT。属主与请求者一致或属主策略已注销时返回 None，沿用调用方策略。
-    fn inode_owner_policy_for_fd_stat(
+    /// 多个应用共用同一 inode。移动后，最先查找源文件的应用可能看不到目标目录，
+    /// 因此路径属性必须按本次请求的视图解析。
+    fn attr_for_inode(
         &self,
-        ino: INodeNo,
+        policy: &Arc<RedirectPolicy>,
         requester_uid: u32,
-    ) -> Option<Arc<RedirectPolicy>> {
-        let owner_uid = {
-            let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-            state.inode_policy_uids.get(&ino.0).copied()?
-        };
-        let owner_policy = self.policy.for_uid_exact(owner_uid)?;
-        if owner_policy.uid.cast_unsigned() == requester_uid {
-            return None;
+        ino: INodeNo,
+    ) -> Result<FileAttr, Errno> {
+        let rel = self.path_for_ino(ino);
+        if rel
+            .as_deref()
+            .is_some_and(|path| policy.is_hidden_rel(path))
+        {
+            return Err(Errno::ENOENT);
         }
-        log::debug!(
-            "fuse getattr fd-owner fallback ino={:x} requester_uid={} owner_uid={}",
-            ino.0,
-            requester_uid,
-            owner_uid
-        );
-        Some(owner_policy)
+        let reader = rel
+            .as_deref()
+            .and_then(|path| self.system_reader_policy_on_miss(requester_uid, policy, path));
+        let policy = reader.as_ref().unwrap_or(policy);
+        let result = self
+            .backend_for_ino(policy, ino, OperationKind::Read)
+            .and_then(|backend| self.visible_attr_for_backend(policy, ino, &backend));
+        // 部分内核的跨进程 fstat 不带 fh。只在路径已脱离或系统媒体服务读取
+        // 已交接的文件时，才允许用仍打开的文件补答缺失的属性。
+        if let Err(errno) = result
+            && errno.code() == libc::ENOENT
+            && (rel.is_none() || is_system_reader_uid(requester_uid))
+            && let Some(file) = self.open_file_for_inode(ino, None)
+        {
+            return file.attr();
+        }
+        result
+    }
+
+    /// 只有匹配的句柄能确定打开文件的应用。按路径修改时间等操作始终使用请求者策略。
+    fn setattr_target(
+        &self,
+        requester: &Arc<RedirectPolicy>,
+        ino: INodeNo,
+        fh: Option<fuser::FileHandle>,
+    ) -> Result<(Arc<BackendPath>, Option<OpenFile>), Errno> {
+        let open_file = match fh {
+            Some(_) => Some(self.open_file_for_inode(ino, fh).ok_or(Errno::EBADF)?),
+            None if self.path_for_ino(ino).is_none() => self.open_file_for_inode(ino, None),
+            None => None,
+        };
+        let opener = open_file
+            .as_ref()
+            .filter(|file| file.opener_uid != requester.uid.cast_unsigned())
+            .and_then(|file| self.policy.for_uid_exact(file.opener_uid));
+        let policy = opener.as_ref().unwrap_or(requester);
+        // 仍按写操作检查当前规则。已删除或被覆盖的文件只能经原句柄修改。
+        let backend = match self.backend_for_ino(policy, ino, OperationKind::Write) {
+            Ok(backend) => backend,
+            Err(errno) if errno.code() == libc::ENOENT => {
+                Arc::clone(&open_file.as_ref().ok_or(errno)?.backend)
+            }
+            Err(errno) => return Err(errno),
+        };
+        Ok((backend, open_file))
     }
 
     fn remember_policy_for_inode_locked(
@@ -649,9 +684,8 @@ impl FuseRedirectFs {
         rel: &str,
         policy: &RedirectPolicy,
     ) {
-        // 跨进程 fstat 回退以「应用属主」为唯一可信登记：系统身份（MP/media/root）
-        // 的解析晚到、失败（attr ENOENT 时 remember 已先行执行）或视图不同，都不得
-        // 覆盖已登记的应用属主；应用属主之间先到者保留。
+        // 只供无法解析命名空间的 root 子进程接续读取。系统身份不覆盖应用登记，
+        // 应用之间保留首次登记，正常应用请求独立按调用方解析。
         let uid = policy.uid.cast_unsigned();
         let is_app_uid = uid >= 10000;
         if let Some(&existing) = state.inode_policy_uids.get(&ino.0)
@@ -1079,22 +1113,6 @@ impl FuseRedirectFs {
     fn invalidate_dir_candidate_cache(&self) {
         let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
         state.clear_dir_candidate_cache();
-    }
-
-    /// open 失败回包留痕：EIO 这类「不该出现」的 errno 是宿主数据面故障的唯一直接
-    /// 痕迹（实测反馈设备 QQ 打开 chatpic 缩略图收到 EIO，且无其它任何日志）。
-    /// ENOENT 是常规探测、EACCES/EROFS 已有监视台账单独记录，均不重复留痕。
-    /// W 级日志不受 verbose 门禁，宿主进程必然落入 running.log。
-    /// create/mkdir 等新建入口的异常 errno 诊断：写路径 O_CREAT 走 create 回调而非 open，
-    /// 不补这个点则「未登记 uid / 旧映射残留」的 ENOENT 与旧只读策略的 EROFS 全部无痕。
-    /// xattr 系 op 的策略解析：与 getattr 一致的属主回退——跨进程 fd 的
-    /// getxattr/setxattr 同样不能按请求者 uid 重路由 rel 路径。
-    fn policy_for_fd_stat_or_request(&self, req: &Request, ino: INodeNo) -> Arc<RedirectPolicy> {
-        let policy = self.policy_for_read_request(req, Some(ino), None);
-        if let Some(owner_policy) = self.inode_owner_policy_for_fd_stat(ino, req.uid()) {
-            return owner_policy;
-        }
-        policy
     }
 
     /// 统一应答错误观测。ENOENT/EACCES 是热路径正常语义，仅 debug 日志开启时

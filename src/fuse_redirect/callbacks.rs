@@ -445,51 +445,17 @@ impl Filesystem for FuseRedirectFs {
 
     fn getattr(&self, req: &Request, ino: INodeNo, fh: Option<FileHandle>, reply: ReplyAttr) {
         let _perf = self.perf.observe(&self.perf.metadata_calls);
-        if fh.is_some()
-            && let Some(open_file) = self.open_file_for_inode(ino, fh)
-        {
-            match open_file.attr() {
-                Ok(attr) => reply.attr(&ATTR_TTL, &attr),
-                Err(errno) => reply.error(errno),
-            }
-            return;
-        }
-        let mut policy = self.policy_for_read_request(req, Some(ino), None);
-        if self
-            .path_for_ino(ino)
-            .is_some_and(|rel| policy.is_hidden_rel(&rel))
-        {
-            reply.error(Errno::ENOENT);
-            return;
-        }
-        // fstat on open fd：fd 可能已跨进程（binder dup），按请求者 uid 重新路由
-        // 会把合法 fstat 打成 ENOENT，回退到 inode 属主策略（文件身份已固定）。
-        // 不以 fh 是否存在为门控：内核对 fstat 未必置 FUSE_GETATTR_FH，而非属主
-        // 经路径 lookup 根本拿不到属主私有 inode，能引用该 ino 即 fd 途径。
-        if let Some(owner_policy) = self.inode_owner_policy_for_fd_stat(ino, req.uid()) {
-            policy = owner_policy;
-        }
-        // 宿主共享会话的系统读取者路径反解：MP 扫描/元数据协商对重定向树的
-        if let Some(rel) = self.path_for_ino(ino)
-            && let Some(owner_policy) = self.system_reader_policy_on_miss(req.uid(), &policy, &rel)
-        {
-            policy = owner_policy;
-        }
-        match self
-            .backend_for_ino(&policy, ino, OperationKind::Read)
-            .and_then(|backend| self.visible_attr_for_backend(&policy, ino, &backend))
-        {
+        let result = if fh.is_some() {
+            self.open_file_for_inode(ino, fh)
+                .ok_or(Errno::EBADF)
+                .and_then(|file| file.attr())
+        } else {
+            let policy = self.policy_for_read_request(req, Some(ino), None);
+            self.attr_for_inode(&policy, req.uid(), ino)
+        };
+        match result {
             Ok(attr) => reply.attr(&ATTR_TTL, &attr),
             Err(errno) => {
-                if errno.code() == libc::ENOENT
-                    && let Some(open_file) = self.open_file_for_inode(ino, None)
-                {
-                    match open_file.attr() {
-                        Ok(attr) => reply.attr(&ATTR_TTL, &attr),
-                        Err(errno) => reply.error(errno),
-                    }
-                    return;
-                }
                 let rel = self.path_for_ino(ino);
                 self.log_reply_error("getattr", req.uid(), rel.as_deref(), errno);
                 reply.error(errno)
@@ -932,9 +898,7 @@ impl Filesystem for FuseRedirectFs {
                 fh,
                 OpenFile {
                     ino,
-                    public_uid: backend
-                        .is_shared_public_backend
-                        .then_some(policy.uid.cast_unsigned()),
+                    opener_uid: policy.uid.cast_unsigned(),
                     backend: Arc::clone(&backend),
                     file: Arc::clone(&file),
                     backing_key: None,
@@ -1342,7 +1306,6 @@ impl Filesystem for FuseRedirectFs {
         let ino = {
             let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
             let ino = Self::ino_for_path_locked(&mut state, &rel);
-            // 同 create：登记属主供跨进程 fstat 回退。
             Self::remember_policy_for_inode_locked(&mut state, ino, &rel, &policy);
             Self::add_lookup_locked(&mut state, ino);
             ino
@@ -1358,7 +1321,7 @@ impl Filesystem for FuseRedirectFs {
     }
 
     fn getxattr(&self, req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let policy = self.policy_for_fd_stat_or_request(req, ino);
+        let policy = self.policy_for_read_request(req, Some(ino), None);
         let outcome =
             self.with_backend_for_xattr(&policy, ino, OperationKind::Read, "getxattr", |c_path| {
                 let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
@@ -1415,7 +1378,7 @@ impl Filesystem for FuseRedirectFs {
             reply.error(Errno::EINVAL);
             return;
         }
-        let policy = self.policy_for_fd_stat_or_request(req, ino);
+        let policy = self.policy_for_request(req);
         let outcome =
             self.with_backend_for_xattr(&policy, ino, OperationKind::Write, "setxattr", |c_path| {
                 let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
@@ -1444,7 +1407,7 @@ impl Filesystem for FuseRedirectFs {
     }
 
     fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let policy = self.policy_for_fd_stat_or_request(req, ino);
+        let policy = self.policy_for_read_request(req, Some(ino), None);
         let outcome =
             self.with_backend_for_xattr(&policy, ino, OperationKind::Read, "listxattr", |c_path| {
                 // SAFETY: c_path 存活且以 NUL 结尾；首查长度，空缓冲合法。
@@ -1481,7 +1444,7 @@ impl Filesystem for FuseRedirectFs {
     }
 
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let policy = self.policy_for_fd_stat_or_request(req, ino);
+        let policy = self.policy_for_request(req);
         let outcome = self.with_backend_for_xattr(
             &policy,
             ino,
@@ -1634,8 +1597,6 @@ impl Filesystem for FuseRedirectFs {
         let ino = {
             let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
             let ino = Self::ino_for_path_locked(&mut state, &rel);
-            // 登记属主：该文件 fd 经 binder 跨进程后，fstat（GETATTR 带 fh）
-            // 需要回退到创建者策略而不是按请求者 uid 重路由。
             Self::remember_policy_for_inode_locked(&mut state, ino, &rel, &policy);
             Self::add_lookup_locked(&mut state, ino);
             ino
@@ -1658,9 +1619,7 @@ impl Filesystem for FuseRedirectFs {
                 fh,
                 OpenFile {
                     ino,
-                    public_uid: backend
-                        .is_shared_public_backend
-                        .then_some(policy.uid.cast_unsigned()),
+                    opener_uid: policy.uid.cast_unsigned(),
                     backend: Arc::clone(&backend),
                     file: Arc::clone(&file),
                     backing_key: None,
@@ -1784,7 +1743,6 @@ impl Filesystem for FuseRedirectFs {
         let ino = {
             let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
             let ino = Self::ino_for_path_locked(&mut state, &rel);
-            // 同 create：登记属主供跨进程 fstat 回退。
             Self::remember_policy_for_inode_locked(&mut state, ino, &rel, &policy);
             Self::add_lookup_locked(&mut state, ino);
             ino
@@ -2020,32 +1978,9 @@ impl Filesystem for FuseRedirectFs {
         reply: ReplyAttr,
     ) {
         let _perf = self.perf.observe(&self.perf.mutation_calls);
-        let mut policy = self.policy_for_request(req);
-        // ftruncate/fchmod 等经跨进程 fd 到达时同样不能按请求者 uid 重路由
-        // （fstat 同理，见 getattr 的属主回退注释）。
-        if let Some(owner_policy) = self.inode_owner_policy_for_fd_stat(ino, req.uid()) {
-            policy = owner_policy;
-        }
-        let open_file = if fh.is_some() || self.path_for_ino(ino).is_none() {
-            self.open_file_for_inode(ino, fh)
-        } else {
-            None
-        };
-        // setattr 全是变更语义（chmod/chown/truncate/utimens），按 Write 解析以让 Real
-        // 直写门控生效：以 Read 解析会让「读得到的真实路径」获得改属性能力。
-        let backend = match self
-            .backend_for_ino(&policy, ino, OperationKind::Write)
-            .or_else(|errno| {
-                if errno.code() == libc::ENOENT {
-                    open_file
-                        .as_ref()
-                        .map(|file| Arc::clone(&file.backend))
-                        .ok_or(errno)
-                } else {
-                    Err(errno)
-                }
-            }) {
-            Ok(backend) => backend,
+        let policy = self.policy_for_request(req);
+        let (backend, open_file) = match self.setattr_target(&policy, ino, fh) {
+            Ok(target) => target,
             Err(errno) => {
                 let rel = self.path_for_ino(ino);
                 self.log_reply_error("setattr", req.uid(), rel.as_deref(), errno);
@@ -2053,7 +1988,10 @@ impl Filesystem for FuseRedirectFs {
                 return;
             }
         };
-        if backend.is_read_only
+        if (backend.is_read_only
+            || open_file
+                .as_ref()
+                .is_some_and(|file| file.backend.is_read_only))
             && (mode.is_some()
                 || uid.is_some()
                 || gid.is_some()
