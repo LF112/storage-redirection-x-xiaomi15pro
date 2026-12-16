@@ -196,6 +196,7 @@ public class Hooker {
       logQueryArgs(this, actualArgs, callerUid);
       SelectionPatch.apply(args, actualArgs, callerUid);
       ProjectionPatch projectionPatch = ProjectionPatch.apply(args, actualArgs, callerUid);
+      QueryPage page = QueryPage.defer(args, actualArgs, callerUid);
       boolean allowMissingMappedTarget = isSingleItemQuery(actualArgs);
       Object result;
       enterProviderInternalCall();
@@ -211,7 +212,8 @@ public class Hooker {
             callerUid,
             projectionPatch.visibleColumns,
             allowMissingMappedTarget,
-            actualArgs);
+            actualArgs,
+            page);
       }
       if (result == null) {
         Cursor empty = emptyQueryCursorIfSafe(actualArgs, projectionPatch, callerUid);
@@ -5806,16 +5808,25 @@ public class Hooker {
       }
     }
 
-    private static boolean isFileMetadata(Object target, String[] columns, int callerUid) {
-      if (!(target instanceof android.net.Uri)) return false;
+    private static Matcher filePath(Object target) {
+      if (!(target instanceof android.net.Uri)) return null;
       android.net.Uri uri = (android.net.Uri) target;
       String path = uri.getEncodedPath();
-      if (!"media".equals(uri.getAuthority()) || path == null) return false;
+      if (!"media".equals(uri.getAuthority()) || path == null) return null;
       Matcher match = FILE_PATH.matcher(path);
-      if (!match.matches()) return false;
+      return match.matches() ? match : null;
+    }
+
+    private static boolean simpleColumns(String[] columns) {
       for (String column : columns) {
         if (column == null || !COLUMN_NAME.matcher(column).matches()) return false;
       }
+      return true;
+    }
+
+    private static boolean isFileMetadata(Object target, String[] columns, int callerUid) {
+      Matcher match = filePath(target);
+      if (match == null || !simpleColumns(columns)) return false;
       // 只取文件名、相册名等列的集合查询也要按路径逐行过滤。聚合表达式保留原投影。
       return match.group(1) != null || hasMediaVisibilityRules(callerUid);
     }
@@ -5832,6 +5843,78 @@ public class Hooker {
         if ("_id".equals(column)) return true;
       }
       return false;
+    }
+  }
+
+  /** 先按调用方视图过滤，再计算分页。否则整页都被隐藏时，相册会误判已经读到末尾。 */
+  private static final class QueryPage {
+    static final QueryPage ALL = new QueryPage(0, Integer.MAX_VALUE);
+    private static final Pattern SQL_LIMIT =
+        Pattern.compile(
+            "(\\d+)(?:\\s*,\\s*(\\d+)|\\s+OFFSET\\s+(\\d+))?", Pattern.CASE_INSENSITIVE);
+    final int offset;
+    final int limit;
+    final String[] honoredArgs;
+
+    private QueryPage(int offset, int limit, String... honoredArgs) {
+      this.offset = offset;
+      this.limit = limit;
+      this.honoredArgs = honoredArgs;
+    }
+
+    static QueryPage defer(Object[] rawArgs, Object[] args, int callerUid) {
+      if (args == null || args.length < 3 || !(args[2] instanceof android.os.Bundle)) return ALL;
+      android.os.Bundle query = (android.os.Bundle) args[2];
+      QueryPage page = parse(query);
+      if (page == ALL
+          || query.containsKey(ContentResolver.QUERY_ARG_GROUP_COLUMNS)
+          || query.containsKey(ContentResolver.QUERY_ARG_SQL_GROUP_BY)) return ALL;
+      Matcher match = ProjectionPatch.filePath(args[0]);
+      if (match == null || match.group(1) != null || !hasMediaVisibilityRules(callerUid))
+        return ALL;
+      if (args[1] != null) {
+        if (!(args[1] instanceof String[])) return ALL;
+        String[] columns = (String[]) args[1];
+        if (!ProjectionPatch.hasPathColumn(columns) || !ProjectionPatch.simpleColumns(columns)) {
+          return ALL;
+        }
+      }
+      android.os.Bundle unpaged = new android.os.Bundle(query);
+      unpaged.remove(ContentResolver.QUERY_ARG_LIMIT);
+      unpaged.remove(ContentResolver.QUERY_ARG_OFFSET);
+      unpaged.remove(ContentResolver.QUERY_ARG_SQL_LIMIT);
+      replaceActualArg(rawArgs, args, 2, unpaged);
+      return page;
+    }
+
+    private static QueryPage parse(android.os.Bundle query) {
+      if (query.containsKey(ContentResolver.QUERY_ARG_LIMIT)) {
+        int limit = query.getInt(ContentResolver.QUERY_ARG_LIMIT, -1);
+        int offset = query.getInt(ContentResolver.QUERY_ARG_OFFSET, 0);
+        if (limit <= 0 || offset < 0) return ALL;
+        return query.containsKey(ContentResolver.QUERY_ARG_OFFSET)
+            ? new QueryPage(
+                offset, limit, ContentResolver.QUERY_ARG_LIMIT, ContentResolver.QUERY_ARG_OFFSET)
+            : new QueryPage(0, limit, ContentResolver.QUERY_ARG_LIMIT);
+      }
+      String sql = query.getString(ContentResolver.QUERY_ARG_SQL_LIMIT);
+      if (sql == null) return ALL;
+      Matcher match = SQL_LIMIT.matcher(sql.trim());
+      if (!match.matches()) return ALL;
+      try {
+        // SQLite 的逗号写法是 offset,limit，和 limit OFFSET offset 顺序相反。
+        int limit = Integer.parseInt(match.group(1));
+        int offset = 0;
+        if (match.group(2) != null) {
+          offset = limit;
+          limit = Integer.parseInt(match.group(2));
+        } else if (match.group(3) != null) {
+          offset = Integer.parseInt(match.group(3));
+        }
+        return limit == 0 ? ALL : new QueryPage(offset, limit, ContentResolver.QUERY_ARG_SQL_LIMIT);
+      } catch (NumberFormatException invalid) {
+        return ALL;
+      }
     }
   }
 
@@ -6446,6 +6529,7 @@ public class Hooker {
     private final int bucketIdColumn;
     private final String[] visibleColumns;
     private final int baseRowCount;
+    private final QueryPage page;
 
     private FilteringCursor(
         Cursor base,
@@ -6457,7 +6541,8 @@ public class Hooker {
         int relativePathColumn,
         String[] bucketIdRewrites,
         int bucketIdColumn,
-        String[] visibleColumns) {
+        String[] visibleColumns,
+        QueryPage page) {
       this.base = base;
       this.rows = rows;
       this.rewrites = rewrites;
@@ -6468,6 +6553,7 @@ public class Hooker {
       this.bucketIdColumn = bucketIdColumn;
       this.visibleColumns = visibleColumns;
       this.baseRowCount = baseRowCount;
+      this.page = page;
     }
 
     static Cursor wrap(
@@ -6475,7 +6561,8 @@ public class Hooker {
         int callerUid,
         String[] visibleColumns,
         boolean allowMissingMappedTarget,
-        Object[] queryArgs) {
+        Object[] queryArgs,
+        QueryPage page) {
       if (base == null || base.isClosed()) return base;
       String[] names = base.getColumnNames();
       int pathColumn = findPathColumn(names);
@@ -6483,19 +6570,21 @@ public class Hooker {
       int relativePathColumn = findColumnIgnoreCase(names, "relative_path");
       int bucketIdColumn = findColumnIgnoreCase(names, "bucket_id");
       int bucketNameColumn = findColumnIgnoreCase(names, "bucket_display_name");
+      boolean patched = visibleColumns != null || page != QueryPage.ALL;
       int count;
       try {
         count = base.getCount();
       } catch (RuntimeException failure) {
-        if (visibleColumns == null) return base;
+        if (!patched) return base;
         base.close();
         throw failure;
       }
       logCursor("wrap", base, pathColumn, count, count, callerUid);
-      if (count <= 0) {
-        if (visibleColumns == null) return base;
+      if (count <= 0 || (page != QueryPage.ALL && pathColumn < 0)) {
+        // 已移除分页参数时，缺少判断可见性所需的路径列也不能直接返回原游标。
+        if (!patched) return base;
         return new FilteringCursor(
-            base, count, new int[0], null, -1, null, -1, null, -1, visibleColumns);
+            base, count, new int[0], null, -1, null, -1, null, -1, visibleColumns, page);
       }
       // issue #7：TIM 冷启动选图空屏 3-4 秒——需要把「一次 MediaStore 查询的逐行
       // 过滤总耗时」直接记进日志，与 native 侧 filter_path 的单行均值互相印证。
@@ -6508,6 +6597,8 @@ public class Hooker {
 
       int[] visibleRows = null;
       int kept = 0;
+      int skip = page.offset;
+      int capacity = Math.min(count, page.limit);
       String[] rewrites = null;
       String[] relativeRewrites = null;
       String[] bucketIdRewrites = null;
@@ -6520,7 +6611,7 @@ public class Hooker {
       int oldPosition = base.getPosition();
       try {
         base.moveToPosition(-1);
-        while (base.moveToNext()) {
+        while (kept < page.limit && base.moveToNext()) {
           int row = base.getPosition();
           long id = readId(base, idColumn);
           if (pathColumn >= 0) {
@@ -6529,9 +6620,12 @@ public class Hooker {
             // 同一次调用里完成，行循环不再逐行跨 JNI 多次。
             String rewritten =
                 path == null ? null : cursorRowAction(path, callerUid, allowMissingMappedTarget);
-            if ((path == null && visibleColumns != null)
-                || (rewritten != null && rewritten.length() == 0)) {
+            if ((path == null && patched) || (rewritten != null && rewritten.length() == 0)) {
               logFilter("filter", id, callerUid);
+              continue;
+            }
+            if (skip > 0) {
+              skip--;
               continue;
             }
             if (shouldLog() && path != null) {
@@ -6561,7 +6655,7 @@ public class Hooker {
             logKeptRow("plain", id, callerUid, path, rewritten, base, bucketIdColumn);
             recordedQueryPaths =
                 recordQueryAccessPaths(path, rewritten, callerUid, recordedQueryPaths);
-            visibleRows = appendVisibleRow(visibleRows, count, kept++, row);
+            visibleRows = appendVisibleRow(visibleRows, capacity, kept++, row);
             continue;
           }
           if (relativePathColumn >= 0) {
@@ -6614,7 +6708,7 @@ public class Hooker {
           visibleRows = appendVisibleRow(visibleRows, count, kept++, row);
         }
       } catch (Throwable failure) {
-        if (visibleColumns != null) {
+        if (patched) {
           base.close();
           throw failure;
         }
@@ -6666,7 +6760,7 @@ public class Hooker {
           && rewrites == null
           && relativeRewrites == null
           && bucketIdRewrites == null
-          && visibleColumns == null) {
+          && !patched) {
         return base;
       }
       int[] rows = null;
@@ -6687,7 +6781,8 @@ public class Hooker {
           relativePathColumn,
           bucketIdRewrites,
           bucketIdColumn,
-          visibleColumns);
+          visibleColumns,
+          page);
     }
 
     private static int[] appendVisibleRow(int[] rows, int count, int kept, int row) {
@@ -6821,7 +6916,7 @@ public class Hooker {
       if (visibleColumns == null && !isAnyPublicMediaRootHidden(callerUid)) return base;
       logFilter("filter_opaque_all", -1, callerUid);
       return new FilteringCursor(
-          base, count, new int[0], null, -1, null, -1, null, -1, visibleColumns);
+          base, count, new int[0], null, -1, null, -1, null, -1, visibleColumns, QueryPage.ALL);
     }
 
     private static String aggregateProbePath(
@@ -7166,14 +7261,16 @@ public class Hooker {
         extras.putInt(ContentResolver.EXTRA_TOTAL_COUNT, -1);
       }
       String[] honored = extras.getStringArray(ContentResolver.EXTRA_HONORED_ARGS);
+      if (honored == null && page != QueryPage.ALL) honored = new String[0];
       if (honored != null
           && (filtered
+              || page != QueryPage.ALL
               || rewrites != null
               || relativeRewrites != null
               || bucketIdRewrites != null)) {
         ArrayList<String> retained = new ArrayList<>();
         for (String arg : honored) {
-          if (filtered
+          if ((filtered || page != QueryPage.ALL)
               && (ContentResolver.QUERY_ARG_LIMIT.equals(arg)
                   || ContentResolver.QUERY_ARG_OFFSET.equals(arg)
                   || ContentResolver.QUERY_ARG_SQL_LIMIT.equals(arg))) continue;
@@ -7187,6 +7284,7 @@ public class Hooker {
           }
           retained.add(arg);
         }
+        retained.addAll(Arrays.asList(page.honoredArgs));
         extras.putStringArray(ContentResolver.EXTRA_HONORED_ARGS, retained.toArray(new String[0]));
       }
       return extras;
