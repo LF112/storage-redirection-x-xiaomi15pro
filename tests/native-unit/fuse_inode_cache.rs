@@ -77,6 +77,88 @@ fn blacklist_blocks_cached_inodes_and_descendants_only_for_this_policy() {
 }
 
 #[test]
+fn miui_secret_album_writes_are_scoped_to_the_gallery_and_album() {
+    use OperationKind::{Mkdir, Write};
+
+    let mut config = cache_config();
+    config.is_monitor_only = true;
+    let other_app = RedirectPolicy::new(config.clone()).unwrap();
+    config.package_name = "com.miui.gallery".into();
+    config.uid += 1;
+    let gallery = RedirectPolicy::new(config).unwrap();
+
+    for parent in ["0/MIUI", "0/MIUI/Gallery", "0/MIUI/Gallery/cloud"] {
+        assert!(gallery.backend_for_relative(parent, Mkdir).is_some());
+        assert!(gallery.backend_for_relative(parent, Write).is_none());
+        assert!(other_app.backend_for_relative(parent, Mkdir).is_none());
+    }
+    for (path, operation) in [
+        ("MIUI/Gallery/cloud/secretAlbum", Mkdir),
+        ("MIUI/Gallery/cloud/secretAlbum/photo.lsa", Write),
+        ("miui/gallery/cloud/secretalbum/video.lsav", Write),
+    ] {
+        let rel = format!("0/{path}");
+        let target = gallery.backend_for_relative(&rel, operation).unwrap();
+        assert!(!target.is_read_only);
+        assert_eq!(target.path, gallery.real_root.join(path));
+        assert!(other_app.backend_for_relative(&rel, operation).is_none());
+    }
+    for rel in [
+        "0/MIUI/Gallery/cloud/secretAlbumBackup/photo.lsa",
+        "0/MIUI/Gallery/cloud/photo.lsa",
+        "0/MIUI/other/photo.lsa",
+        "0/MIUI/Gallery/cloud/secretAlbum/../photo.lsa",
+    ] {
+        for operation in [Write, Mkdir] {
+            assert!(
+                gallery.backend_for_relative(rel, operation).is_none(),
+                "{rel}"
+            );
+        }
+    }
+}
+
+#[test]
+fn miui_secret_album_respects_user_and_redirect_rules() {
+    let mut config = cache_config();
+    config.package_name = "com.miui.gallery".into();
+    config.uid += 10 * 100_000;
+    config.app_data_dir = "/data/user/10/com.miui.gallery".into();
+    config.mount_root = Some("/storage/emulated/10".into());
+    config.redirect_target = "/storage/emulated/10".into();
+    config.is_mapping_mode_only = true;
+    let album = "/storage/emulated/10/MIUI/Gallery/cloud/secretAlbum";
+    let photo = "10/MIUI/Gallery/cloud/secretAlbum/photo.lsa";
+    let write = |config, rel: &str| {
+        RedirectPolicy::new(config)
+            .unwrap()
+            .backend_for_relative(rel, OperationKind::Write)
+    };
+    assert!(!write(config.clone(), photo).unwrap().is_read_only);
+    let foreign = "0/MIUI/Gallery/cloud/secretAlbum/photo.lsa";
+    assert!(write(config.clone(), foreign).unwrap().is_read_only);
+
+    config.read_only_paths = vec![album.into()];
+    assert!(write(config.clone(), photo).unwrap().is_read_only);
+    config.blacklisted_paths = std::mem::take(&mut config.read_only_paths);
+    assert!(write(config.clone(), photo).is_none());
+    config.sandboxed_paths = std::mem::take(&mut config.blacklisted_paths);
+    assert!(write(config.clone(), photo).unwrap().path.ends_with(
+        "Android/data/com.miui.gallery/sdcard/MIUI/Gallery/cloud/secretAlbum/photo.lsa"
+    ));
+    config.path_mappings = vec![crate::domain::PathMapping::new(
+        album.into(),
+        "/storage/emulated/10/Pictures/Mapped".into(),
+    )];
+    assert!(
+        write(config, photo)
+            .unwrap()
+            .path
+            .ends_with("Pictures/Mapped/photo.lsa")
+    );
+}
+
+#[test]
 fn moved_photo_uses_the_requesters_view_for_stat_and_timestamp_changes() {
     let mut source = cache_config();
     source.is_mapping_mode_only = true;
