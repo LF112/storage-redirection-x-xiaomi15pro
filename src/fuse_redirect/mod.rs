@@ -776,7 +776,7 @@ impl FuseRedirectFs {
 
     /// 按已解析后端回答 inode 元数据类请求；缓存身份变化时重新路由并更新仍对应的 inode。
     ///
-    /// `operation` 决定写门控是否生效：Real 直写门控只在 `OperationKind::Write` 下拦截
+    /// `operation` 决定写门控是否生效：Real 直写门控检查所有非读取操作
     /// （见 `RedirectPolicy::resolve_relative`），变更类回调必须传 Write——传 Read 会
     /// 让「读得到的路径」直接获得写/删能力，宿主又以 uid 0 执行底层操作，内核权限一并
     /// 被绕过（2026-11-27 公开 issue #21：unlink/rmdir 删掉存储根 root:media_rw 目录）。
@@ -905,7 +905,12 @@ impl FuseRedirectFs {
         };
         let rel = Self::child_rel(&parent_rel, name)?;
         let policy = self.policy_for_request(req);
-        let mut backend = self.backend_for_relative(&policy, &rel, OperationKind::Write)?;
+        let operation = if operation_name == "mkdir" {
+            OperationKind::Mkdir
+        } else {
+            OperationKind::Write
+        };
+        let mut backend = self.backend_for_relative(&policy, &rel, operation)?;
         // HyperOS 下载 bind 在任务入队瞬间创建，快照 TTL 可能刚好错过；新建入口
         // 强制重读 init mountinfo，避免首次 CREATE 与 bind 创建竞态时落到被遮蔽的
         // 真实目录（真机 2026-10-19：商店增量下载校验 error=3 的直接成因）。

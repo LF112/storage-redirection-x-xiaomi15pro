@@ -180,6 +180,7 @@ pub(super) enum BackendKind {
 pub(super) enum OperationKind {
     Read,
     Write,
+    Mkdir,
 }
 
 struct BackendDecision {
@@ -1103,6 +1104,17 @@ impl RedirectPolicy {
         }
     }
 
+    /// 小米系统相册把加密文件写到公共媒体集合之外。首次使用时只允许逐级建目录，
+    /// 父目录的改名、删除和其他文件写入仍走普通应用规则。
+    fn allows_secret_album_write(&self, storage_path: &str, operation: OperationKind) -> bool {
+        const SECRET_ALBUM: &str = "MIUI/Gallery/cloud/secretAlbum";
+        self.package_name == "com.miui.gallery"
+            && paths::relative_child_path(storage_path, &self.storage_root).is_some_and(|rel| {
+                paths::is_same_or_child(rel, SECRET_ALBUM)
+                    || operation == OperationKind::Mkdir && paths::is_child(SECRET_ALBUM, rel)
+            })
+    }
+
     /// 相对路径 → 后端路径的唯一实现（P5 前后口径共用，探针与真实解析都走这里）。
     fn resolve_relative(&self, rel: &str, operation: OperationKind) -> Option<BackendPath> {
         // 拒绝策略先于任何路径解析生效：所有调用点（lookup/getattr/create/write/readdir/…）
@@ -1162,17 +1174,17 @@ impl RedirectPolicy {
         // 支付宝在存储根创建 `alipay/`、微信创建 `tencent/`，原生下这些 mkdir
         // 会被 MP 拒绝）。这里按原生语义收紧：应用会话（非系统回退、非系统
         // 代写）的写操作只有落在自有私有目录、自身映射目标、配置放行目录、
-        // 公共媒体集合、`Android/media` 共享子树或同 UID 组兄弟包名的私有目录
-        // 时才允许 Real 直写，其余一律拒绝——与「完全不使用模块」时的原生行为
-        // 对齐。读操作与系统会话不受影响。
+        // 公共媒体集合、`Android/media` 共享子树、同 UID 组兄弟包名的私有目录
+        // 或系统相册自己的私密目录时才允许 Real 直写。
         if decision.kind == BackendKind::Real
-            && matches!(operation, OperationKind::Write)
+            && operation != OperationKind::Read
             && !self.is_system_fallback
             && !is_system_write_delegate_session(&self.package_name)
             && own_mapping_target.is_none()
             && !self.is_own_private_storage_path(&resolved_storage_path)
             && !self.matches_any(&self.allowed_real_index, &resolved_storage_path)
             && !is_native_public_media_write_path(&resolved_storage_path)
+            && !self.allows_secret_album_write(&resolved_storage_path, operation)
             && !is_shared_media_subtree_write_path(&resolved_storage_path)
             && !is_same_uid_private_write_path(&resolved_storage_path, self.uid)
         {
