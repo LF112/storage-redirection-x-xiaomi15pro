@@ -48,13 +48,16 @@ enum class TestCase(val id: String) {
   MEDIASTORE_THUMBNAIL_VIDEO("mediastore_thumbnail_video"),
   MEDIASTORE_READ_THUMBNAIL_IMAGE("mediastore_read_thumbnail_image"),
   MEDIASTORE_OPEN_TYPED_COLLECTION("mediastore_open_typed_collection"),
+  MEDIASTORE_SAVE_EXIF("mediastore_save_exif"),
   FILE_LIST_DIR("file_list_dir"),
   FILE_LIST_DIR_TREE("file_list_dir_tree"),
   FILE_CREATE("file_create"),
   FILE_READ("file_read"),
+  FILE_MEDIA_PROVIDER_READ("file_media_provider_read"),
   FILE_WRITE("file_write"),
   FILE_WRITE_THEN_OVERWRITE("file_write_then_overwrite"),
   FILE_OVERWRITE("file_overwrite"),
+  FILE_MMAP_READWRITE("file_mmap_readwrite"),
   FILE_WRITE_DENIED("file_write_denied"),
   FILE_DELETE("file_delete"),
   FILE_DELETE_DENIED("file_delete_denied"),
@@ -63,6 +66,7 @@ enum class TestCase(val id: String) {
   FILE_ATOMIC_SAVE("file_atomic_save"),
   FILE_MUTATION_LIFECYCLE("file_mutation_lifecycle"),
   FILE_RENAME("file_rename"),
+  FILE_MOTION_PUBLISH("file_motion_publish"),
   FILE_RENAME_DENIED("file_rename_denied"),
   FILE_STAT("file_stat"),
   FILE_ACCESS("file_access"),
@@ -160,9 +164,11 @@ enum class TestCase(val id: String) {
       this in
           setOf(
               FILE_READ,
+              FILE_MEDIA_PROVIDER_READ,
               FILE_WRITE,
               FILE_WRITE_THEN_OVERWRITE,
               FILE_OVERWRITE,
+              FILE_MMAP_READWRITE,
               FILE_WRITE_DENIED,
               FILE_DELETE,
               FILE_DELETE_DENIED,
@@ -245,15 +251,18 @@ enum class TestCase(val id: String) {
       MEDIASTORE_THUMBNAIL_IMAGE -> mediaStore.thumbnailImage(args)
       MEDIASTORE_THUMBNAIL_VIDEO -> mediaStore.thumbnailVideo(args)
       MEDIASTORE_READ_THUMBNAIL_IMAGE -> mediaStore.readThumbnailImage(args)
-      MEDIASTORE_OPEN_TYPED_COLLECTION -> mediaStore.openTypedAssetFileCollection()
+      MEDIASTORE_OPEN_TYPED_COLLECTION -> mediaStore.openTypedAssetFileCollection(args)
+      MEDIASTORE_SAVE_EXIF -> mediaStore.saveExif()
 
       FILE_LIST_DIR -> file.listDir(args)
       FILE_LIST_DIR_TREE -> file.listDirTree(args)
       FILE_CREATE -> file.create(args)
       FILE_READ -> file.read(args)
+      FILE_MEDIA_PROVIDER_READ -> file.mediaProviderRead(args)
       FILE_WRITE -> file.write(args)
       FILE_WRITE_THEN_OVERWRITE -> file.writeThenOverwrite(args)
       FILE_OVERWRITE -> file.overwrite(args)
+      FILE_MMAP_READWRITE -> file.mmapReadWrite(args)
       FILE_WRITE_DENIED -> file.writeDenied(args)
       FILE_DELETE -> file.delete(args)
       FILE_DELETE_DENIED -> file.deleteDenied(args)
@@ -262,6 +271,7 @@ enum class TestCase(val id: String) {
       FILE_ATOMIC_SAVE -> file.atomicSave(args)
       FILE_MUTATION_LIFECYCLE -> file.mutationLifecycle(args)
       FILE_RENAME -> file.rename(args)
+      FILE_MOTION_PUBLISH -> file.motionPublish(args)
       FILE_RENAME_DENIED -> file.renameDenied(args)
       FILE_STAT -> file.stat(args)
       FILE_ACCESS -> file.access(args)

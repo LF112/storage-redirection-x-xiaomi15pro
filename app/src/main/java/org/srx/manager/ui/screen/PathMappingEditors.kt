@@ -20,28 +20,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.itos.coui.layout.Divider as CouiDivider
 import org.srx.manager.CenteredDialog
 import org.srx.manager.GlassCard
-import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.SrxTextField
 import org.srx.manager.data.SrxConfigNormalizer
 import org.srx.manager.data.UserProfile
 import org.srx.manager.ui.component.ConfirmDeleteDialog
 import org.srx.manager.ui.component.ShatterRow
 import org.srx.manager.ui.theme.LocalSrxColorScheme
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxRowMetrics
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxThemeCoui
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -65,16 +67,26 @@ private fun PathInputDialog(
             pathTextFieldValue(normalizeEditablePathInput(initialValue, userId, allowRuleSyntax))
         )
       }
+  val invalidFolder =
+      !allowRuleSyntax &&
+          SrxConfigNormalizer.sanitizeEditablePath(value.text, false, allowWildcards).isBlank()
   CenteredDialog(
       title = title,
       summary = null,
       show = show,
       onDismiss = onDismiss,
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton(
+                  confirmText,
+                  { onConfirm(value.text) },
+                  SrxDialogButtonRole.Primary,
+                  enabled = !invalidFolder,
+              ),
+          ),
   ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-      val invalidFolder =
-          !allowRuleSyntax &&
-              SrxConfigNormalizer.sanitizeEditablePath(value.text, false, allowWildcards).isBlank()
       SrxTextField(
           value = value,
           onValueChange = {
@@ -94,16 +106,6 @@ private fun PathInputDialog(
       }
       PathSuggestionBrowser(value.text, userId, onListDirectories) {
         value = pathTextFieldValue(it)
-      }
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            confirmText,
-            { onConfirm(value.text) },
-            enabled = !invalidFolder,
-            modifier = Modifier.weight(1f),
-            primary = true,
-        )
       }
     }
   }
@@ -191,6 +193,16 @@ private fun MappingInputDialog(
       summary = null,
       show = show,
       onDismiss = onDismiss,
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton(
+                  confirmText,
+                  { onConfirm(effective(from.text, fromPrivate), effective(to.text, toPrivate)) },
+                  SrxDialogButtonRole.Primary,
+                  enabled = canConfirm,
+              ),
+          ),
   ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
       SrxTextField(
@@ -276,16 +288,6 @@ private fun MappingInputDialog(
             modifier = Modifier.fillMaxWidth(),
         )
       }
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            confirmText,
-            { onConfirm(effective(from.text, fromPrivate), effective(to.text, toPrivate)) },
-            modifier = Modifier.weight(1f),
-            primary = true,
-            enabled = canConfirm,
-        )
-      }
     }
   }
 }
@@ -326,9 +328,9 @@ private fun privateToggle(
           cornerRadius = 16.dp,
           backgroundColor = accent.copy(alpha = if (active) 0.2f else 0.1f),
       ) {
-        top.yukonga.miuix.kmp.basic.Icon(
+        SrxThemeIcon(
             // LeftSplitScreen2 = 未切换（普通路径），LeftSplitScreen1 = 已切换到私有目录。
-            imageVector = if (active) SrxIcons.LeftSplitScreen1 else SrxIcons.LeftSplitScreen2,
+            icon = if (active) SrxIcon.LeftSplitScreen1 else SrxIcon.LeftSplitScreen2,
             contentDescription = if (active) "退出应用私有目录" else "切换到应用私有目录",
             tint = accent,
             modifier = Modifier.size(18.dp),
@@ -537,7 +539,7 @@ internal fun ConfigGroupHeader(
     title: String,
     addLabel: String,
     onAdd: () -> Unit,
-    addIcon: ImageVector = SrxIcons.Add,
+    addIcon: SrxIcon = SrxIcon.Add,
 ) {
   Row(
       modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
@@ -570,6 +572,10 @@ internal fun ConfigDivider(startInset: Dp = 0.dp, endInset: Dp = 0.dp) {
   val effectiveStart =
       if (isSrxThemeCoui()) startInset + SrxRowMetrics.iconSize() + SrxRowMetrics.itemSpacing()
       else startInset
+  if (isSrxThemeCoui()) {
+    CouiDivider(startIndent = effectiveStart, endIndent = endInset)
+    return
+  }
   Box(
       Modifier.fillMaxWidth()
           .padding(start = effectiveStart, end = endInset)
@@ -623,7 +629,7 @@ private fun RuleRow(
         lineHeight = 16.sp,
     )
     RoundIconAction(
-        SrxIcons.Close,
+        SrxIcon.Close,
         "删除",
         { onRemove(value) },
         danger = true,
@@ -673,7 +679,7 @@ private fun MappingRow(
         lineHeight = 16.sp,
     )
     RoundIconAction(
-        SrxIcons.Close,
+        SrxIcon.Close,
         "删除",
         { onRemove(request) },
         danger = true,

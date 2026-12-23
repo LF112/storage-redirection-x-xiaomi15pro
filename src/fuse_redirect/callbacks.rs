@@ -4,7 +4,7 @@
 // readdir/readdirplus 的目录项收集。Fs 自身的状态、句柄与策略解析留在 mod.rs，
 // 回调改动不会碰到状态结构。
 
-use super::attrs::file_type_from_std;
+use super::attrs::{file_attr_from_metadata, file_type_from_std};
 use super::helpers::{
     elapsed_ns, fuse_open_operation_name, fuse_setattr_operation_name, open_flags_create,
     open_flags_write, paths_eq,
@@ -40,6 +40,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, SystemTime};
+
+fn dir_candidate_cache_key(policy: &super::policy::RedirectPolicy, rel: &str) -> String {
+    format!("{:016x}|{}|{}", policy.fingerprint, policy.uid, rel)
+}
 
 /// sqlite `-shm` 边车的最小合法尺寸（一个 wal-index 区域）。
 ///
@@ -333,6 +337,28 @@ fn write_full_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Resu
     Ok(total)
 }
 
+/// 读满 `buffer` 或直到 backend 真正 EOF。
+///
+/// 非 writeback 模式下，FUSE 的短 READ 应答会被内核视为 EOF 并更新 inode 的
+/// `i_size`；因此这里只把真实 EOF（`Ok(0)`）或读取错误作为结束，不能把 daemon
+/// 的固定缓冲上限当成文件结尾（Issue #28：高 readahead 设备上的 mmap 尾页
+/// 会因短应答缩尺寸而触发 SIGBUS）。
+fn read_full_at(file: &File, buffer: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buffer.len() {
+        match file.read_at(&mut buffer[total..], offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
 /// xattr 首查/取值两段式应答的中间产物：`size==0` 的探测请求回长度，其余回数据。
 pub(super) enum XattrOutcome {
     Size(u32),
@@ -360,19 +386,24 @@ impl Filesystem for FuseRedirectFs {
         // 原值，根因另案处理：子进程不应在 FUSE 路径上做元数据操作。
         let max_background_enabled = config.set_max_background(128).is_ok();
         let congestion_enabled = config.set_congestion_threshold(96).is_ok();
-        // 128 KiB 是 Linux FUSE 的默认写入上限：内核据 max_write 推导
-        // max_pages（128KiB/4KiB=32 页），每个 worker 的接收缓冲最多只会被
-        // 写满一个请求的量。此前取 4 MiB 时 max_pages=256，宿主 16 个 worker
-        // 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
-        // 大块 I/O 由 writeback 缓存与 passthrough 直通承担，不依赖这个值。
+        // 128 KiB 是 Linux FUSE 的默认写入上限：内核不会发出更大的 WRITE，
+        // worker 接收缓冲按协商出的 max_write 分配。此前取 4 MiB 时，宿主 16 个
+        // worker 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
+        // max_readahead 另在下方收敛到 MAX_READ_SIZE，限制的是 mmap/readahead 应答。
         let max_write_enabled = config.set_max_write(128 * 1024).is_ok();
-        // 内核写回缓存：小块写先落内核页缓存、按大块回传，砍掉每请求同步往返。
-        // 真机 2026-10-15：同步往返模式下 4K 写 6.9MB/s（每请求 ~550μs），远低于系统
-        // FUSE 的 353MB/s。注意 writeback_cache 不是 legacy mount data 选项（传了会
-        // EINVAL），只能在 INIT 应答里请求 FUSE_WRITEBACK_CACHE 能力位。
-        let writeback_enabled = config
-            .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
-            .is_ok();
+        // 内核用 max(max_write, max_readahead) 推导 max_pages。若 daemon 只在
+        // read 回调里用固定缓冲截断应答，却不把 max_readahead 一起降下来，高
+        // readahead 设备会发出大于缓冲的 FUSE_READ；关闭 writeback 后，短应答会被
+        // 内核按 EOF 吸收并缩小 i_size，已有 mmap 的尾部访问随即 SIGBUS（Issue #28）。
+        // 这里把 INIT 协商上限对齐读缓冲；回调侧仍按请求长度完整应答，避免两端漂移。
+        let negotiated_max_readahead = match config.set_max_readahead(MAX_READ_SIZE as u32) {
+            Ok(_) => MAX_READ_SIZE as u32,
+            Err(kernel_max_readahead) => kernel_max_readahead,
+        };
+        // 不申请 FUSE_WRITEBACK_CACHE：写回缓存把 i_size 与页缓存钉在内核 inode
+        // 上，相机先经后端 fd 写大 `.pending-*`，再经本 FUSE 打开同一文件复制/
+        // 改名时，读方命中打开瞬间的旧尺寸即截断出损坏图（Issue #26）。关闭后
+        // 写请求同步往返，大块 I/O 吞吐由 passthrough 直通承担。
         // passthrough 必须在 INIT 应答里申请能力位，否则内核拒绝所有 backing 注册，
         // open_backing 首败即触发会话级关闭，数据面永远走 daemon 往返（真机 2026-10-15：
         // 大文件 1.9GB 写期间宿主会话 daemon CPU 124%，487MB/s 封顶；内核直通后大 IO
@@ -382,10 +413,8 @@ impl Filesystem for FuseRedirectFs {
             passthrough_enabled && config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok();
         self.passthrough_enabled
             .store(passthrough_negotiated, Ordering::Relaxed);
-        self.writeback_enabled
-            .store(writeback_enabled, Ordering::Relaxed);
         log::info!(
-            "fuse init pkg={} kernel_abi={} passthrough_supported={} passthrough_enabled={} passthrough_negotiated={} probe_state={:?} passthrough_disabled_by_marker={} stack_depth={} max_background={} congestion={} max_write={} writeback={}",
+            "fuse init pkg={} kernel_abi={} passthrough_supported={} passthrough_enabled={} passthrough_negotiated={} probe_state={:?} passthrough_disabled_by_marker={} stack_depth={} max_background={} congestion={} max_readahead={} max_write={} writeback=false",
             self.policy.session().package_name,
             config.kernel_abi(),
             passthrough_supported,
@@ -396,8 +425,8 @@ impl Filesystem for FuseRedirectFs {
             stack_depth_enabled,
             max_background_enabled,
             congestion_enabled,
-            max_write_enabled,
-            writeback_enabled
+            negotiated_max_readahead,
+            max_write_enabled
         );
         Ok(())
     }
@@ -540,6 +569,22 @@ impl Filesystem for FuseRedirectFs {
             reply.opened(FileHandle(fh), FopenFlags::FOPEN_CACHE_DIR);
             return;
         }
+        if let Some(bare_private) = policy.android_private_denial_kind(&rel) {
+            let errno = if bare_private {
+                Errno::EACCES
+            } else {
+                Errno::ENOENT
+            };
+            log::debug!(
+                "fuse android private opendir denied pkg={} uid={} rel={:?} errno={}",
+                policy.package_name,
+                req.uid(),
+                rel,
+                errno.code()
+            );
+            reply.error(errno);
+            return;
+        }
         let mut scan_ns = 0u64;
         let mut retries = 0u64;
         let (fh, entry_count) = loop {
@@ -556,8 +601,7 @@ impl Filesystem for FuseRedirectFs {
                 let state = self.state.read().unwrap_or_else(|err| err.into_inner());
                 state
                     .dir_candidate_cache
-                    .get(&rel)
-                    .filter(|cached| cached.policy_fingerprint == policy.fingerprint)
+                    .get(&dir_candidate_cache_key(&policy, &rel))
                     .map(|cached| {
                         (
                             cached.created_at,
@@ -634,7 +678,10 @@ impl Filesystem for FuseRedirectFs {
             if !from_cache {
                 let estimated_bytes =
                     estimate_cached_dir_candidates_bytes(&rel, &candidates, &sources);
-                if let Some(previous) = state.dir_candidate_cache.remove(&rel) {
+                if let Some(previous) = state
+                    .dir_candidate_cache
+                    .remove(&dir_candidate_cache_key(&policy, &rel))
+                {
                     state.dir_candidate_cache_bytes = state
                         .dir_candidate_cache_bytes
                         .saturating_sub(previous.estimated_bytes);
@@ -675,9 +722,8 @@ impl Filesystem for FuseRedirectFs {
                         .dir_candidate_cache_bytes
                         .saturating_add(estimated_bytes);
                     state.dir_candidate_cache.insert(
-                        rel,
+                        dir_candidate_cache_key(&policy, &rel),
                         CachedDirCandidates {
-                            policy_fingerprint: policy.fingerprint,
                             created_at: Instant::now(),
                             estimated_bytes,
                             candidates: candidates.clone(),
@@ -882,14 +928,15 @@ impl Filesystem for FuseRedirectFs {
         }
         let mut open_flags = flags.0 | libc::O_CLOEXEC;
         open_flags &= !libc::O_CREAT;
-        let file = match Self::open_backend_file(&backend.path, open_flags, 0) {
-            Ok(file) => file,
-            Err(errno) => {
-                Self::log_unexpected_open_errno(&policy, &backend.rel, errno);
-                reply.error(errno);
-                return;
-            }
-        };
+        let (file, public_view) =
+            match Self::open_routed_file(&policy, &backend, open_flags, 0, None) {
+                Ok(file) => file,
+                Err(errno) => {
+                    Self::log_unexpected_open_errno(&policy, &backend.rel, errno);
+                    reply.error(errno);
+                    return;
+                }
+            };
         let file = Arc::new(file);
         let fh = {
             let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
@@ -917,12 +964,16 @@ impl Filesystem for FuseRedirectFs {
         // SQLite 家族禁止 passthrough：passthrough backing fd 上的 write/ftruncate
         // 绕过宿主直落 f2fs，不更新 FUSE inode 的 size；只排 `-shm` 会让 `.db`/`-wal`
         // 与另一条通道各持一代缓存，SQLite 读到旧 size 后判损坏并删库。
-        let passthrough_excluded = media_sqlite_userspace_only
+        let passthrough_excluded = public_view
+            || media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
+        // 直通 backing 按 (dev, ino) 复用：内核 passthrough 要求同一 FUSE inode
+        // 的所有 open 回复复用同一 backing_id，按读写分桶注册第二个 backing 会让
+        // open 返回 EIO（Android 17 / kernel 6.12 实测，场景 42 回归）。
         if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
             match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
                 Ok(backing) => {
-                    reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE, &backing)
+                    reply.opened_passthrough(FileHandle(fh), FopenFlags::empty(), &backing)
                 }
                 Err(error) => {
                     self.passthrough_enabled.store(false, Ordering::Relaxed);
@@ -960,12 +1011,15 @@ impl Filesystem for FuseRedirectFs {
             };
             Arc::clone(&open_file.file)
         };
-        let requested = (size as usize).min(MAX_READ_SIZE);
+        // 内核只会按协商出的 max_pages 发 READ；不能在这里按内部缓冲上限截断。
+        // 关闭 writeback 时，任何短于请求长度的应答都会被内核当作 EOF 并缩小
+        // i_size，已有 mmap 之后的页面访问会造成 SIGBUS（Issue #28）。
+        let requested = size as usize;
         FUSE_READ_BUFFER.with(|buffer| {
             let mut buffer = buffer.borrow_mut();
             let reused = buffer.capacity() >= requested;
             buffer.resize(requested, 0);
-            match file.read_at(&mut buffer, offset) {
+            match read_full_at(&file, &mut buffer, offset) {
                 Ok(n) => {
                     self.perf.record_read_buffer(n, reused);
                     reply.data(&buffer[..n]);
@@ -1558,11 +1612,12 @@ impl Filesystem for FuseRedirectFs {
             }
             warn_host_fuse_media_sqlite(policy.as_ref(), &backend.rel, "create");
         }
-        let file = match Self::open_backend_file_for_create(
-            &backend.path,
+        let (file, public_view) = match Self::open_routed_file(
+            &policy,
+            &backend,
             flags | libc::O_CREAT | libc::O_CLOEXEC,
             create_mode,
-            metadata,
+            Some(metadata),
         ) {
             Ok(file) => file,
             Err(errno) => {
@@ -1601,7 +1656,23 @@ impl Filesystem for FuseRedirectFs {
             Self::add_lookup_locked(&mut state, ino);
             ino
         };
-        let attr = match self.attr_for_backend(&policy, ino, &backend) {
+        let attr = match if public_view {
+            super::public_view::metadata(&policy, &backend)
+                .map(|metadata| {
+                    let mut attr = file_attr_from_metadata(ino, metadata);
+                    // 公共后端对外展示属主按策略 uid 归一（与 `attr_for_backend` /
+                    // `OpenFile::attr` 同口径）；create 响应直接取系统视图 metadata，
+                    // 不归一会出现 create 返回 MP uid、后续 stat 返回应用 uid 的分裂。
+                    if backend.is_shared_public_backend {
+                        attr.uid = policy.uid.cast_unsigned();
+                        attr.gid = MEDIA_RW_GID;
+                    }
+                    attr
+                })
+                .map_err(errno_from_io)
+        } else {
+            self.attr_for_backend(&policy, ino, &backend)
+        } {
             Ok(attr) => attr,
             Err(errno) => {
                 let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
@@ -1631,8 +1702,11 @@ impl Filesystem for FuseRedirectFs {
         policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
         // 与 open 同理：新建的 SQLite 主库/边车也不得给 passthrough backing，否则
         // 首个写操作就把 inode 交回内核直通，另一条通道再次读到旧 size。
-        let passthrough_excluded = media_sqlite_userspace_only
+        let passthrough_excluded = public_view
+            || media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
+        // 与 open 同理：backing 按 (dev, ino) 复用，不能按读写意图分桶注册第二个
+        // backing——内核 passthrough 对同一 inode 多 backing 直接回 EIO。
         if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
             match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
                 Ok(backing) => {
@@ -1701,6 +1775,24 @@ impl Filesystem for FuseRedirectFs {
             }
         };
         let create_mode = mode & !libc::S_IFMT & !umask;
+        if policy.uses_public_view(&backend) {
+            // 同一系统视图语义：普通文件 mknod 也由系统 FUSE 落盘并派生属主/mode。
+            if let Err(error) = super::public_view::open(
+                &policy,
+                &backend,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                create_mode,
+            ) {
+                let errno = errno_from_io(error);
+                Self::log_unexpected_open_errno(&policy, &backend.rel, errno);
+                reply.error(errno);
+                return;
+            }
+            self.invalidate_dir_candidate_cache();
+            policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
+            self.reply_entry_for_rel(req.uid(), &policy, &rel, reply);
+            return;
+        }
         let staged = match StagedEntry::new(&backend.path) {
             Ok(staged) => staged,
             Err(errno) => {
@@ -1785,6 +1877,22 @@ impl Filesystem for FuseRedirectFs {
             }
         };
         let mode = mode & !umask;
+        if policy.uses_public_view(&backend) {
+            let public_mode = adjust_metadata_mode(
+                mode,
+                backend.is_shared_public_backend,
+                backend.is_app_private_backend,
+                true,
+            );
+            if let Err(error) = super::public_view::mkdir(&policy, &backend, public_mode) {
+                reply.error(errno_from_io(error));
+                return;
+            }
+            self.invalidate_dir_candidate_cache();
+            policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
+            self.reply_entry_for_rel(req.uid(), &policy, &rel, reply);
+            return;
+        }
         let staged = match StagedEntry::new(&backend.path) {
             Ok(staged) => staged,
             Err(errno) => {
@@ -1922,21 +2030,34 @@ impl Filesystem for FuseRedirectFs {
         // `rename*`，目标文件本身仍应留下可检索的创建/更新记录；否则下载器常见的
         // “临时文件 -> 最终文件”提交动作会让最终文件在监视页完全消失。
         let destination_existed = std::fs::symlink_metadata(&new_backend.path).is_ok();
-        let result = if rename_flags & rename_noreplace_flag != 0 {
+        let public = policy.uses_public_view(&old_backend) && policy.uses_public_view(&new_backend);
+        let result = if public {
+            super::public_view::rename(
+                &policy,
+                &old_backend,
+                &new_backend,
+                rename_flags & rename_noreplace_flag != 0,
+            )
+            .map_err(errno_from_io)
+        } else if rename_flags & rename_noreplace_flag != 0 {
             rename_noreplace(&old_backend.path, &new_backend.path)
         } else {
             std::fs::rename(&old_backend.path, &new_backend.path).map_err(errno_from_io)
         };
         match result {
             Ok(()) => {
-                fix_existing_path_metadata(
-                    &new_backend.path,
-                    policy.uid,
-                    new_backend.is_shared_public_backend,
-                );
+                // 系统创建的文件必须保留原属主，改成 media_rw 后 MP 截断时无法更新时间戳。
+                if !public {
+                    fix_existing_path_metadata(
+                        &new_backend.path,
+                        policy.uid,
+                        new_backend.is_shared_public_backend,
+                    );
+                }
                 let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
                 remap_inode_path(&mut state, &old_rel, &new_rel);
                 state.clear_dir_candidate_cache();
+                drop(state);
                 policy.emit_monitor_mutation(
                     if destination_existed {
                         "write"
@@ -2014,6 +2135,7 @@ impl Filesystem for FuseRedirectFs {
             reply.error(Errno::EROFS);
             return;
         }
+        let public_view = policy.uses_public_view(&backend);
 
         // 经 proc fd 跟随已打开的 inode，避免覆盖/删除后误改同名新文件。
         let fd_path = open_file.as_ref().map(|file| {
@@ -2027,7 +2149,16 @@ impl Filesystem for FuseRedirectFs {
                 backend.is_app_private_backend,
                 path.is_dir(),
             );
-            if let Err(errno) = chmod_path(path, mode) {
+            let result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::chmod_fd(&open.file, mode).map_err(errno_from_io)
+                }
+                (true, None) => {
+                    super::public_view::chmod(&policy, &backend, mode).map_err(errno_from_io)
+                }
+                (false, _) => chmod_path(path, mode),
+            };
+            if let Err(errno) = result {
                 reply.error(errno);
                 return;
             }
@@ -2043,7 +2174,16 @@ impl Filesystem for FuseRedirectFs {
             } else {
                 gid.unwrap_or(u32::MAX)
             };
-            if let Err(errno) = chown_path(path, uid, gid) {
+            let result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::chown_fd(&open.file, uid, gid).map_err(errno_from_io)
+                }
+                (true, None) => {
+                    super::public_view::chown(&policy, &backend, uid, gid).map_err(errno_from_io)
+                }
+                (false, _) => chown_path(path, uid, gid),
+            };
+            if let Err(errno) = result {
                 reply.error(errno);
                 return;
             }
@@ -2059,17 +2199,34 @@ impl Filesystem for FuseRedirectFs {
                 requested
             }
         });
-        if let Some(size) = size
-            && let Err(errno) = truncate_path(path, size)
-        {
-            reply.error(errno);
-            return;
+        if let Some(size) = size {
+            let truncate_result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::truncate_fd(&open.file, size).map_err(errno_from_io)
+                }
+                (true, None) => {
+                    super::public_view::truncate(&policy, &backend, size).map_err(errno_from_io)
+                }
+                (false, _) => truncate_path(path, size),
+            };
+            if let Err(errno) = truncate_result {
+                reply.error(errno);
+                return;
+            }
         }
-        if (atime.is_some() || mtime.is_some())
-            && let Err(errno) = utimens_path(path, atime, mtime)
-        {
-            reply.error(errno);
-            return;
+        if atime.is_some() || mtime.is_some() {
+            let result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::utimens_fd(&open.file, atime, mtime).map_err(errno_from_io)
+                }
+                (true, None) => super::public_view::utimens(&policy, &backend, atime, mtime)
+                    .map_err(errno_from_io),
+                (false, _) => utimens_path(path, atime, mtime),
+            };
+            if let Err(errno) = result {
+                reply.error(errno);
+                return;
+            }
         }
 
         match open_file.as_ref().map_or_else(
@@ -2091,6 +2248,30 @@ impl Filesystem for FuseRedirectFs {
             && let Some(owner_policy) = self.system_reader_policy_on_miss(req.uid(), &policy, &rel)
         {
             policy = owner_policy;
+        }
+        // Android/data|obb 私有目录在 monitor-only/mapping-only 宿主视图上必须
+        // 保持原生可见性：裸目录节点可 stat、access(F_OK|X_OK) 放行，列目录与
+        // R_OK/W_OK 探测回 EACCES；他包目录整体回 ENOENT。
+        if let Some(rel) = self.path_for_ino(ino)
+            && let Some(bare_private) = policy.android_private_denial_kind(&rel)
+            && (!bare_private
+                || mask.contains(AccessFlags::R_OK)
+                || mask.contains(AccessFlags::W_OK))
+        {
+            let errno = if bare_private {
+                Errno::EACCES
+            } else {
+                Errno::ENOENT
+            };
+            log::debug!(
+                "fuse android private access denied pkg={} uid={} rel={:?} errno={}",
+                policy.package_name,
+                req.uid(),
+                rel,
+                errno.code()
+            );
+            reply.error(errno);
+            return;
         }
         // W_OK 探测与真正的写入同一口径：按 Write 解析，让 Real 直写门控参与判定。
         let operation = if mask.contains(AccessFlags::W_OK) {
@@ -2370,7 +2551,7 @@ fn append_backend_dir_entries(
             // 可能相等，因此这条放宽不会让重定向侧条目被误判为真实侧后端。
             paths_eq(&item.path(), &child_backend.path)
                 || policy.is_real_backend_path_for_storage_rel(
-                    &policy.full_storage_rel(&child_rel),
+                    &policy.normalized_full_storage_rel(&child_rel),
                     &item.path(),
                 )
         };

@@ -183,8 +183,8 @@
     {
       "id": 31,
       "config_mode": "standard",
-      "bash_title": "关闭重定向：缩略图与原图均按真实 MediaStore 路径读取",
-      "powershell_title": "disabled redirect keeps thumbnail and full image readable"
+      "bash_title": "关闭重定向：缩略图、原图与集合 URI 原图 fd 均按真实 MediaStore 路径读取",
+      "powershell_title": "disabled redirect keeps thumbnail, full image and original fd readable"
     },
     {
       "id": 32,
@@ -269,6 +269,12 @@
       "config_mode": "auto",
       "bash_title": "SQLite 幽灵名称与自有 media bind：后端目录被绕过视图删除后恢复且无需重启 MediaProvider",
       "powershell_title": "sqlite ghost names and own media bind: backend-only removal recovers without restarting MediaProvider"
+    },
+    {
+      "id": 46,
+      "config_mode": "standard",
+      "bash_title": "FUSE 双视图：后端增长后 stat/read 立即看到最新尺寸，大读回不缩 i_size",
+      "powershell_title": "FUSE dual view: stat/read stay fresh and large mmap readback keeps i_size"
     }
   ]
 }
