@@ -5,6 +5,10 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 
+#[cfg(test)]
+#[path = "../../tests/native-unit/owner_repair.rs"]
+mod tests;
+
 pub(super) fn start() -> io::Result<()> {
     let socket = UnixDatagram::bind_addr(&metadata_repair::owner_address()?)?;
     if !companion_socket::configure(socket.as_raw_fd(), 0) {

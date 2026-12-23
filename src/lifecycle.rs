@@ -10,6 +10,10 @@ mod specialize_post;
 mod specialize_pre;
 mod visibility_mount;
 
+#[cfg(test)]
+#[path = "../tests/native-unit/specialize_api.rs"]
+mod specialize_api_tests;
+
 use crate::companion_policy;
 use crate::java_hook;
 use crate::logging::Logger;

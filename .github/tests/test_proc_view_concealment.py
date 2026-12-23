@@ -510,19 +510,16 @@ class SystemViewCloneTest(unittest.TestCase):
         start = self.apply.index("fn create_transient_system_view_anchor(")
         # 函数体到下一个顶层结构体为止（锚点结构体紧跟 impl 块之后）。
         body = self.apply[start : self.apply.index("struct SystemViewAnchor", start)]
-        self.assertIn("system_view_clone.borrow_mut().take()", body)
-        self.assertIn("clone.attach_at(&anchor_root)", body)
-        # 克隆优先：其分支必须早于回退源。
+        # HyperOS 的首选克隆也要用 probe 校验连接代际，按实际附着与重新捕获的顺序判断。
         #
         # 回退源必须是**系统视图**：不得退回 `/mnt/pass_through/...` 这类 f2fs 直连后端——
         # 那样自有私有目录里的 SQLite 边车会按调用方 umask 落 0600，MP 用自身身份打不开，
         # 跨进程读同一份库的一方即 `SQLITE_CANTOPEN`（真机 2026-11-12 实测）。
         self.assertNotIn('format!("/mnt/pass_through/', body)
-        self.assertLess(
-            body.index("system_view_clone.borrow_mut().take()"),
-            body.index('format!("/proc/1/root/mnt/user/{}/emulated"'),
-            "克隆锚点必须优先于回退的系统视图源",
-        )
+        first = body.index("system_view_clone.borrow_mut().take()")
+        fallback = body.index("SystemViewClone::capture(")
+        self.assertIn("clone.attach_at(&anchor_root)", body[first:fallback])
+        self.assertIn("anchor_generation_is_current(&anchor_root, &probe)", body[first:fallback])
 
     def test_anchor_fallback_recaptures_instead_of_binding(self) -> None:
         """回退分支必须**重新克隆**，不得退化成 bind。
@@ -544,12 +541,13 @@ class SystemViewCloneTest(unittest.TestCase):
         start = self.apply.index("fn create_transient_system_view_anchor(")
         body = self.apply[start : self.apply.index("struct SystemViewAnchor", start)]
         # 回退分支内必须再取一次克隆并附着，二者缺一即回退失效。
-        fallback = body[body.index('format!("/proc/1/root/mnt/user/{}/emulated"') :]
-        self.assertIn("SystemViewClone::capture(", fallback)
+        self.assertIn('format!("/proc/1/root/mnt/user/{}/emulated"', body)
+        fallback = body[body.index("SystemViewClone::capture(") :]
         self.assertIn("clone.attach_at(&anchor_root)", fallback)
+        self.assertIn("anchor_generation_is_current(&anchor_root, &probe)", fallback)
         # 不得把跨命名空间 magic link 当挂载源：它是只读探针，只用于取数比较。
-        self.assertNotIn("self.bind_mount(&probe", fallback)
-        self.assertNotIn("bind_mount(&source", fallback)
+        self.assertNotIn("self.bind_mount(&probe", body)
+        self.assertNotIn("bind_mount(&source", body)
 
 
 class AndroidMediaVisibilityTest(unittest.TestCase):

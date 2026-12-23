@@ -11,6 +11,10 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::time::Duration;
 
+#[cfg(test)]
+#[path = "../tests/native-unit/writer_path.rs"]
+mod tests;
+
 /// 是否允许模块自动调整重定向后端的 owner、group 和 mode。
 ///
 /// 正式构建未设置该环境变量，保持历史行为；实验 CI 构建设置为 `1`，
