@@ -91,8 +91,8 @@ pub struct ServerSpecializeArgs {
     pub effective_capabilities: *mut jni_sys::jlong,
 }
 
-// Zygisk API 表的 Rust 侧句柄，所有方法内部都做空指针保护
-#[derive(Clone, Copy)]
+// 表和 impl_ptr 都由加载器持有，只能在 Zygisk 生命周期回调内使用。
+// 特化后即使原地址仍有映射，也可能已经复用为其他对象。
 pub struct Api {
     table: *mut ApiTable,
 }
@@ -100,16 +100,6 @@ pub struct Api {
 impl Api {
     pub fn new(table: *mut ApiTable) -> Self {
         Self { table }
-    }
-
-    /// 暴露底层表指针，供调用方在使用前判断该表所在映射是否仍然有效。
-    ///
-    /// 表由注入框架（Zygisk Next 的 libzygisk.so）持有。该库在 specialize 结束后
-    /// 可能被卸载（2026-11-10 A17 实测：`linker=system` 下 MediaProvider 进程里
-    /// libzygisk.so 完全不在 /proc/self/maps，`linker=builtin` 下仍在），届时表
-    /// 指针成为悬垂指针，任何解引用都会 SIGSEGV。调用方必须先校验再使用。
-    pub(crate) fn table_ptr(&self) -> *mut ApiTable {
-        self.table
     }
 
     // 连接 companion 子进程，返回通信 socket 的 fd

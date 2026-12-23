@@ -17,6 +17,9 @@
 #[path = "../app_error_ring.rs"]
 mod app_error_ring;
 #[cfg(target_os = "android")]
+#[path = "../lifecycle/companion_policy.rs"]
+mod companion_policy;
+#[cfg(target_os = "android")]
 #[path = "../config.rs"]
 mod config;
 #[cfg(target_os = "android")]

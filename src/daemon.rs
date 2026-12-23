@@ -2,6 +2,8 @@ use crate::config::{SettingsHub, watcher};
 
 #[path = "daemon/media_hook_heal.rs"]
 mod media_hook_heal;
+#[path = "daemon/owner_repair.rs"]
+mod owner_repair;
 use crate::daemon_monitor::RegularAppMonitor;
 use crate::daemon_mount::{
     MountOperation, MountRequest, cleanup_all_mount_states, execute_mount_request,
@@ -679,6 +681,11 @@ pub fn main_entry() -> i32 {
     }
     crate::fuse_redirect::config::refresh_fuse_capability_snapshot("daemon_start");
     policy::refresh_shared_uid_cache();
+    if crate::metadata_repair::enabled()
+        && let Err(error) = owner_repair::start()
+    {
+        log::warn!("writer owner repair unavailable error={}", error);
+    }
     // 一次性存量属主迁移（ci.49 前版本误 chown 的私有树残留）：线程内自行等待
     // CE 就绪并受完成标记门控，已迁移设备仅多一条 skip 日志。
     crate::owner_migration::spawn_once();

@@ -119,6 +119,16 @@ fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i
 
 /// 接收凭据与至多一个 FD；失败时自动关闭已经接收的 FD。
 pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred, Option<OwnedFd>)> {
+    let (size, sender, file, _) = receive_message(fd, payload, None)?;
+    Ok((size, sender, file))
+}
+
+/// 数据报的回包地址必须与凭据、文件描述符来自同一次 recvmsg。
+pub fn receive_message(
+    fd: RawFd,
+    payload: &mut [u8],
+    peer: Option<&mut libc::sockaddr_un>,
+) -> io::Result<(usize, libc::ucred, Option<OwnedFd>, libc::socklen_t)> {
     let mut control = [0usize; CONTROL_WORDS];
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
@@ -131,6 +141,10 @@ pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred,
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = size_of_val(&control);
+        if let Some(address) = peer {
+            msg.msg_name = (&raw mut *address).cast();
+            msg.msg_namelen = size_of_val(address) as _;
+        }
         let received = loop {
             let result = libc::recvmsg(fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC);
             if result >= 0 {
@@ -193,7 +207,7 @@ pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred,
                     "missing companion credentials",
                 ))
             },
-            |credentials| Ok((received, credentials, passed_fd)),
+            |credentials| Ok((received, credentials, passed_fd, msg.msg_namelen)),
         )
     }
 }

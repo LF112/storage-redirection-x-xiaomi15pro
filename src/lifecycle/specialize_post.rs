@@ -14,6 +14,12 @@ static PLT_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 impl RuntimeFlow {
     pub fn post_app_specialize(&mut self, _args: *const abi::AppSpecializeArgs) {
+        self.finish_app_specialization();
+        // 包括所有提前返回路径，特化结束后都不能再访问加载器的表。
+        self.api = None;
+    }
+
+    fn finish_app_specialization(&mut self) {
         let perf_started_ms = monotonic_ms();
         // 此时进程域已切换，私有日志通道可用：把 pre（zygote 阶段）只能写进 logcat
         // 的关键结论补投到 running.log，避免开机几十秒后 logcat 缓冲滚掉即永久丢失。

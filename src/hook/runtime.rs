@@ -610,8 +610,7 @@ fn chown_private_path_if_needed(
         return;
     }
 
-    // 只修复 owner，保留 MediaProvider 为该层选择的 gid。companion_fchown 同样
-    // 使用 gid=-1，因此进程内成功与 root companion 回退的结果保持一致。
+    // 只修复 owner，保留 MediaProvider 为该层选择的 gid。守护进程同样使用 gid=-1。
     // SAFETY: c_path 持有 NUL 结尾的路径直到调用返回，属主与组号按值传入。
     let ret = unsafe { libc::lchown(c_path.as_ptr(), owner_uid.cast_unsigned(), u32::MAX) };
     if ret == 0 {
@@ -629,21 +628,21 @@ fn chown_private_path_if_needed(
     if error_no == libc::EPERM || error_no == libc::EACCES {
         chmod_private_node_if_needed(&c_path, path, &st, owner_package, private_root);
         // 进程内 lchown 被 EPERM 拒绝（MP 等普通 uid 无 CAP_CHOWN，真机 2026-10-18
-        // 实证 media.module 全链 denied）：经 companion（root）对 open fd 即时
+        // 实证 media.module 全链 denied）：经守护进程对 open fd 即时
         // fchown——fd 在应用拿到之前已是正确属主，零竞态零扫描。
-        if fd >= 0 && crate::hook::companion_api::companion_fchown(fd, owner_uid) {
+        if fd >= 0 && crate::metadata_repair::request_fchown(fd, owner_uid) {
             return;
         }
         // 目录（mkdir/mkdirat 钩子不持有 fd）此前在此处静默失败：无 CAP_CHOWN
         // 的代写进程对私有树目录的属主修复全部落空，累积成 uid=1023/2773 的
-        // 漂移目录（2026-10-21 用户反馈）。就地打开一个只读 fd 交给 companion
+        // 漂移目录（2026-10-21 用户反馈）。就地打开一个只读 fd 交给守护进程
         // fchown，补上「目录无 fd 通道」的结构性缺口；文件路径 O_DIRECTORY
         // 打开会 ENOTDIR，回退普通只读打开再试一次。
         if fd < 0
             && open_fd_for_owner_fix(path, true)
                 .or_else(|| open_fd_for_owner_fix(path, false))
                 .is_some_and(|opened| {
-                    let fixed = crate::hook::companion_api::companion_fchown(opened, owner_uid);
+                    let fixed = crate::metadata_repair::request_fchown(opened, owner_uid);
                     // SAFETY: opened 是刚打开的合法 fd，close 不借用其它数据。
                     unsafe { libc::close(opened) };
                     fixed

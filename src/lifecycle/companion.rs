@@ -5,7 +5,6 @@ use crate::logging::Logger;
 use crate::platform::companion_socket;
 use crate::platform::fs;
 use libc::{SIG_IGN, SIGPIPE, c_int, signal};
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
@@ -79,9 +78,7 @@ pub(crate) fn run_brokered_hyos_request(client_fd: c_int, sender: &libc::ucred) 
     write_status(client_fd, i32::from(ok));
 }
 
-/// 处理 fchown 请求：recvmsg 收 4 字节 uid 与 SCM_RIGHTS 携带的 fd，以 root
-/// 身份 fchown 后回写状态。fd 由 MP hook 在 open:create 应答前传递，文件在
-/// 应用拿到 fd 之前即为正确属主。
+/// 兼容旧的 F 请求。特化结束后的代写钩子直接向守护进程传递描述符。
 fn handle_fchown_request(client_fd: c_int, caller: &libc::ucred) {
     let mut uid_buffer = [0u8; 4];
     let Ok((received, sender, Some(file))) = companion_socket::receive(client_fd, &mut uid_buffer)
@@ -95,57 +92,8 @@ fn handle_fchown_request(client_fd: c_int, caller: &libc::ucred) {
         return;
     }
     let uid = i32::from_ne_bytes(uid_buffer);
-    let authorized = caller.uid == 0
-        || i32::try_from(caller.uid).is_ok_and(|uid| {
-            crate::platform::packages::packages_for_uid(uid).is_ok_and(|packages| {
-                packages
-                    .iter()
-                    .any(|package| crate::redirect::policy::is_system_writer_package(package))
-            })
-        });
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: stat 指向可写结构，file 在请求处理期间保持打开。
-    let stat_ok = unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) } == 0;
-    let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok();
-    let package = if stat_ok {
-        // SAFETY: fstat 成功写满结构。
-        target
-            .as_ref()
-            .and_then(|path| path.to_str())
-            .and_then(|path| {
-                super::companion_policy::chown_target_package(
-                    path,
-                    uid,
-                    // SAFETY: 此分支仅在 fstat 成功写满结构后执行。
-                    unsafe { stat.assume_init() }.st_mode,
-                )
-            })
-    } else {
-        None
-    };
-    let target_valid = package.is_some_and(|package| {
-        crate::platform::packages::uid_for_package(&package, uid / 100000)
-            .ok()
-            .flatten()
-            == Some(uid)
-    });
-    if !authorized || !target_valid {
-        log::error!("fchown request uid invalid uid={}", uid);
-        write_status(client_fd, 0);
-        return;
-    }
-    // SAFETY: file 在调用期间持有该描述符，gid_t 的全一位值要求内核保留原来的组。
-    let result = unsafe { libc::fchown(file.as_raw_fd(), uid.cast_unsigned(), u32::MAX) };
-    if result == 0 {
-        log::info!("companion fchown ok uid={}", uid);
-    } else {
-        log::warn!(
-            "companion fchown failed uid={} errno={}",
-            uid,
-            crate::platform::errno::last()
-        );
-    }
-    write_status(client_fd, i32::from(result == 0));
+    let ok = crate::metadata_repair::fchown_for_writer(caller.uid, file, uid);
+    write_status(client_fd, i32::from(ok));
 }
 
 /// 软重启（zygote/system_server 级）不重跑模块的 service.sh：daemon 死后

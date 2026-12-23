@@ -1,5 +1,4 @@
 mod caller;
-pub mod companion_api;
 pub(crate) mod config_watcher;
 mod context;
 mod diagnostic;
